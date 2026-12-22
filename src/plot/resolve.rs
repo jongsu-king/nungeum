@@ -58,6 +58,15 @@ pub fn grid_shape(spec: &FigureSpec, n: usize) -> (usize, usize) {
     (rows, cols)
 }
 
+/// Where a curve from `a` to `b` begins on a log axis: at the first point it can show.
+pub fn log_start(a: f64, b: f64, x: &[f64]) -> f64 {
+    if a > 0.0 {
+        return a;
+    }
+    let first = x.iter().copied().filter(|x| *x > 0.0 && *x < b).fold(f64::INFINITY, f64::min);
+    if first.is_finite() { first } else { a }
+}
+
 pub fn resolve_style(spec: &FigureSpec, rows: usize, cols: usize) -> Result<(Style, Canvas)> {
     let preset = spec.preset.as_deref().unwrap_or("single").to_lowercase();
     let mm = 72.0 / 25.4;
@@ -653,10 +662,11 @@ pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, sl
         if rs.cats.is_some() {
             return Err(NgError::new("spec", "a series on a category axis cannot be fitted").at("fit"));
         }
-        let fspec = FitSpec { model: f.model.clone(), expr: f.expr.clone(), params: f.params.clone(), range: f.range, absolute_sigma: f.absolute_sigma, max_iter: f.max_iter };
+        let fspec = FitSpec { model: f.model.clone(), expr: f.expr.clone(), params: f.params.clone(), range: f.range, absolute_sigma: f.absolute_sigma, weights: f.weights, max_iter: f.max_iter };
         let res = fit::fit(&rs.x, &y_raw, yerr_raw.as_deref(), &fspec).map_err(|e| e.at("fit"))?;
         let [a, b] = f.extend.unwrap_or(res.report.x_range);
         let (a, b) = (a.min(b), a.max(b));
+        let a = if cx.xlog { log_start(a, b, &rs.x) } else { a };
         let ns = 500;
         let curve_x: Vec<f64> = (0..ns)
             .map(|i| {

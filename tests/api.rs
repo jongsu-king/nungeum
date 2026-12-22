@@ -378,3 +378,167 @@ fn contour_labels_stay_clear_of_other_lines() {
     assert!(d["message"].as_str().unwrap().contains("at 4, 4.2, 4.4;"), "{d}");
     assert_eq!(r["ok"], true);
 }
+
+/// Counts with Poisson noise that is the same on every run.
+fn counts(mean: impl Fn(f64) -> f64, x: &[f64]) -> Vec<f64> {
+    let mut s = 11u64;
+    let mut u = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    x.iter()
+        .map(|x| {
+            let m = mean(*x);
+            let z = (-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos();
+            (m + m.sqrt() * z).round().max(0.0)
+        })
+        .collect()
+}
+
+#[test]
+fn values_are_read_off_a_curve() {
+    let data = json!({"columns": {"V": [0.0, 0.5, 1.0, 1.1, 1.2], "fwd": [20.0, 19.0, 10.0, 1.0, -9.0], "rev": [20.5, 19.5, 12.0, 4.0, -4.0]}});
+    let r = ok("values", json!({"data": data, "x": "V", "y": ["fwd", "rev"], "at": 0, "level": [0, 30]}));
+    assert_eq!(r["curves"][0]["at"], json!([{"x": 0.0, "y": 20.0}]));
+    assert_eq!(r["curves"][0]["level"], json!([{"y": 0.0, "x": [1.11]}, {"y": 30.0, "x": []}]));
+    assert_eq!(r["curves"][1]["level"][0]["x"], json!([1.15]));
+    assert!(r["curves"][0]["notes"][0].as_str().unwrap().contains("never reaches 30"));
+    // Largest power from a computed column, and a place outside the data.
+    let r = ok("values", json!({"data": data, "x": "V", "y": "P", "at": [2], "steps": [{"op": "compute", "expr": "V * fwd", "as": "P"}]}));
+    assert_eq!(r["curves"][0]["highest"], json!({"x": 1.0, "y": 10.0}));
+    assert_eq!(r["curves"][0]["at"], json!([{"x": 2.0, "y": null}]));
+    // A sweep up and down crosses twice.
+    let r = ok("values", json!({"data": {"columns": {"x": [0, 1, 2, 1, 0], "y": [-1, 1, 3, -1, -3]}}, "level": 0}));
+    assert_eq!(r["curves"][0]["level"][0]["x"], json!([0.5, 1.25]));
+    assert!(r["curves"][0]["notes"][0].as_str().unwrap().contains("order measured"));
+    assert_eq!(err("values", json!({"data": data, "x": "V", "y": "fwd", "level": "zero"})).code, "spec");
+}
+
+#[test]
+fn repeated_measurements_become_bars_with_errors() {
+    let data = json!({"columns": {"Film": ["A", "B", "A", "B"], "PCE (%)": [18.0, 21.0, 20.0, 21.0]}});
+    let step = json!([{"op": "group", "by": "Film"}]);
+    let r = ok("plot", json!({"data": data, "x": "Film", "series": [{"type": "bar", "x": "Film", "y": "PCE", "yerr": "PCE_sd", "transform": step}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["panels"][0]["series"][0]["y_extent"], json!([19.0, 21.0]));
+    assert_eq!(r["panels"][0]["y"]["label"], "PCE (%)");
+    // All rows of a short result are shown.
+    let r = ok("transform", json!({"data": data, "steps": step}));
+    assert_eq!(r["preview"]["head"], json!([["A", 19.0, 1.41421, 1.0, 2.0], ["B", 21.0, 0.0, 0.0, 2.0]]));
+}
+
+#[test]
+fn counts_are_weighted_by_what_is_expected() {
+    let x: Vec<f64> = (0..300).map(|i| i as f64).collect();
+    let y = counts(|x| 6.0 + 2000.0 * (-x / 30.0).exp(), &x);
+    let data = json!({"columns": {"t": x, "N": y}});
+    let plain = ok("fit", json!({"data": data, "model": "exp_decay"}));
+    assert!(plain["notes"].to_string().contains("poisson"), "{plain}");
+    let r = ok("fit", json!({"data": data, "model": "exp_decay", "weights": "poisson"}));
+    for (n, v) in [("y0", 6.0), ("amplitude", 2000.0), ("tau", 30.0)] {
+        let p = &r["params"][n];
+        assert!((p["value"].as_f64().unwrap() - v).abs() < 3.5 * p["stderr"].as_f64().unwrap(), "{n}: {p}");
+    }
+    let red = r["stats"]["reduced_chi2"].as_f64().unwrap();
+    assert!((red - 1.0).abs() < 0.3 && r["warnings"] == json!([]), "{red} {}", r["warnings"]);
+    // The same result in a figure, and with two datasets.
+    let s = ok("plot", json!({"data": data, "series": [{"type": "scatter", "x": "t", "y": "N", "fit": {"model": "exp_decay", "weights": "poisson"}}]}));
+    assert_eq!(s["panels"][0]["series"][0]["fit"]["params"]["tau"], r["params"]["tau"]);
+    let z = counts(|x| 9.0 + 500.0 * (-x / 30.0).exp(), &x);
+    let two = json!({"columns": {"t": x, "N": y, "M": z}});
+    let g = ok("fit", json!({"data": two, "x": "t", "model": "exp_decay", "weights": "poisson", "shared": ["tau"], "datasets": [{"y": "N"}, {"y": "M"}]}));
+    let tau = &g["shared"]["tau"];
+    assert!((tau["value"].as_f64().unwrap() - 30.0).abs() < 3.5 * tau["stderr"].as_f64().unwrap(), "{tau}");
+    assert!((g["stats"]["reduced_chi2"].as_f64().unwrap() - 1.0).abs() < 0.3, "{}", g["stats"]);
+    assert!(g["notes"].to_string().contains("weighted as counts"));
+
+    let e = err("fit", json!({"data": {"columns": {"x": [1, 2, 3, 4], "y": [3, 2, -1, 0]}}, "model": "linear", "weights": "poisson"}));
+    assert_eq!((e.code, e.at.as_deref()), ("data", Some("weights")));
+    let e = err("fit", json!({"data": {"columns": {"x": [1, 2, 3], "y": [3, 2, 1], "e": [1, 1, 1]}}, "y": "y", "yerr": "e", "model": "linear", "weights": "poisson"}));
+    assert!(e.message.contains("both"));
+}
+
+#[test]
+fn a_value_near_zero_can_be_well_known() {
+    let noise = |i: usize| 0.01 * ((i * 7919 % 101) as f64 / 50.0 - 1.0);
+    let x: Vec<f64> = (0..120).map(|i| i as f64 * 0.05 - 3.0).collect();
+    let y: Vec<f64> = x.iter().enumerate().map(|(i, x)| (-2.77 * x * x).exp() + noise(i)).collect();
+    let r = ok("fit", json!({"data": {"columns": {"x": x, "y": y}}, "model": "gaussian + constant"}));
+    let c = &r["params"]["gaussian1_center"];
+    assert!(c["value"].as_f64().unwrap().abs() < 0.02, "{c}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    // A second lifetime that is not there is still called out.
+    let y: Vec<f64> = x.iter().enumerate().map(|(i, x)| (-(x + 3.0) / 2.0).exp() + noise(i)).collect();
+    let t: Vec<f64> = x.iter().map(|x| x + 3.0).collect();
+    let r = ok("fit", json!({"data": {"columns": {"t": t, "y": y}}, "model": "biexp_decay"}));
+    assert!(!r["warnings"].as_array().unwrap().is_empty(), "{r}");
+}
+
+#[test]
+fn the_picture_of_a_fit_can_be_changed() {
+    let dir = std::env::temp_dir().join(format!("nungeum-figure-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let x: Vec<f64> = (0..100).map(|i| i as f64).collect();
+    let y = counts(|x| 20.0 + 3000.0 * (-x / 15.0).exp(), &x);
+    let svg = |figure: Value| {
+        let f = dir.join("fit.svg");
+        let r = ok("fit", json!({"data": {"columns": {"t": x, "N": y}}, "model": "exp_decay", "weights": "poisson", "output": f, "figure": figure}));
+        assert!(r["diagnostics"].is_null(), "{r}");
+        std::fs::read_to_string(&f).unwrap()
+    };
+    let size = |s: &str| s.split("viewBox=\"0 0 ").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let plain = svg(json!({}));
+    let changed = svg(json!({"x": "Delay (ns)", "y": {"label": "Counts", "scale": "log"}, "title": "Film A", "preset": "double"}));
+    for word in ["Delay (ns)", "Counts", "Film A"] {
+        assert!(changed.contains(word) && !plain.contains(word), "{word}");
+    }
+    assert_ne!(size(&plain), size(&changed));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let e = err("fit", json!({"data": xy(), "model": "linear", "figure": {"ylabel": "y"}}));
+    assert_eq!(e.at.as_deref(), Some("figure.ylabel"));
+    for (figure, at) in [(json!({"preset": "poster"}), "figure.preset"), (json!({"y": {"min": 5, "max": 1}}), "figure.y")] {
+        let e = err("fit", json!({"data": xy(), "model": "linear", "output": dir.join("no.png"), "figure": figure}));
+        assert_eq!(e.at.as_deref(), Some(at));
+    }
+}
+
+#[test]
+fn a_log_color_scale_has_a_choice_for_zero() {
+    let plot = |z: Value| call("plot", json!({"x": "x", "y": "y", "z": z, "series": [{"type": "heatmap", "x": [1, 2], "y": [1, 2], "z": [[0, 1], [10, 100]]}]}), None, false);
+    let of = |z: Value| {
+        let r = plot(z).unwrap().json;
+        (r["ok"].as_bool().unwrap(), codes(&r))
+    };
+    let code = || vec!["log_nonpositive".to_string()];
+    assert_eq!(of(json!({"label": "z", "scale": "log"})), (false, code()));
+    for choice in ["lowest", "blank"] {
+        assert_eq!(of(json!({"label": "z", "scale": "log", "nonpositive": choice})), (true, code()));
+    }
+    assert_eq!(plot(json!({"label": "z", "nonpositive": "lowest"})).err().unwrap().at.as_deref(), Some("z.nonpositive"));
+    let e = err("plot", json!({"x": {"label": "x", "nonpositive": "lowest"}, "y": "y", "series": [{"x": [1, 2], "y": [1, 2]}]}));
+    assert_eq!(e.at.as_deref(), Some("x.nonpositive"));
+}
+
+#[test]
+fn the_legend_keeps_off_annotation_lines() {
+    let figure = |legend: Value| {
+        ok("plot", json!({"x": "x", "y": {"label": "y", "min": 0, "max": 10}, "legend": legend,
+            "series": [{"x": [0, 1, 2, 3], "y": [1, 1.2, 1.1, 1], "label": "Current"}], "annotations": [{"type": "hline", "y": 9.2}, {"type": "vline", "x": 2.5}]}))
+    };
+    assert_eq!(codes(&figure(json!("top-right"))), ["legend_on_annotation"]);
+    let r = figure(json!("best"));
+    assert_eq!(codes(&r), [] as [&str; 0], "{r}");
+}
+
+#[test]
+fn a_band_reports_its_edges() {
+    let r = ok("plot", json!({"x": "x", "y": "y", "series": [{"type": "band", "x": [1, 2], "ymin": [1, 2], "ymax": [2, 5]}]}));
+    assert_eq!(r["panels"][0]["series"][0]["y_extent"], json!([1.0, 5.0]));
+}
+
+#[test]
+fn tool_descriptions_are_short() {
+    let r = mcp::handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+    let size = r["result"]["tools"].to_string().len();
+    assert!(size < 28_000, "{size} bytes");
+}

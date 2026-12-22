@@ -22,6 +22,8 @@ pub struct TickOpts<'a> {
     pub minor: Option<usize>,
     pub minor_default: bool,
     pub format: Option<&'a str>,
+    /// Accept an axis with a single labelled tick rather than crowd it.
+    pub sparse: bool,
 }
 
 /// The step 1, 2 or 5 × 10^k that gives at most `max_ticks` ticks over `range`.
@@ -144,7 +146,12 @@ pub fn linear(lo: f64, hi: f64, max_ticks: usize, o: &TickOpts) -> Result<TickSe
         }
         (None, None) => {
             let s = nice_step(range, max_ticks);
-            (multiples(lo, hi, s), s)
+            let t = multiples(lo, hi, s);
+            // One number does not make a scale: take a finer step if there is room for it.
+            match (t.len() < 2 && !o.sparse).then(|| finer(lo, hi, s, range * 0.5 / max_ticks as f64)).flatten() {
+                Some(s) => (multiples(lo, hi, s), s),
+                None => (t, s),
+            }
         }
     };
 
@@ -186,7 +193,12 @@ pub fn linear(lo: f64, hi: f64, max_ticks: usize, o: &TickOpts) -> Result<TickSe
         Some(n) => n,
         None if o.minor_default && o.values.is_none() => {
             let mant = step / 10f64.powf(step.log10().floor());
-            if (mant - 2.0).abs() < 1e-6 { 3 } else { 4 }
+            // Minor steps of 1, 2 or 5: 2 and 4 are cut in four, 3 in three, the rest in five.
+            match (mant * 10.0).round() as i32 {
+                20 | 40 | 80 => 3,
+                30 => 2,
+                _ => 4,
+            }
         }
         None => 0,
     };
@@ -205,6 +217,13 @@ pub fn linear(lo: f64, hi: f64, max_ticks: usize, o: &TickOpts) -> Result<TickSe
         }
     }
     Ok(TickSet { major, labels, minor, exponent, step })
+}
+
+/// The largest step below `step`, but not below `least`, that puts two ticks or more on the axis.
+fn finer(lo: f64, hi: f64, step: f64, least: f64) -> Option<f64> {
+    let mag = 10f64.powf(step.log10().floor());
+    let try_steps = |list: &[f64]| list.iter().map(|m| m * mag).filter(|s| *s < step * (1.0 - 1e-9) && *s >= least).find(|s| multiples(lo, hi, *s).len() >= 2);
+    try_steps(&[5.0, 2.0, 1.0, 0.5, 0.2, 0.1]).or_else(|| try_steps(&[4.0, 3.0, 2.5, 0.8, 0.4, 0.3, 0.25]))
 }
 
 fn multiples(lo: f64, hi: f64, step: f64) -> Vec<f64> {
@@ -320,6 +339,20 @@ mod tests {
         assert_eq!(nice_step(100.0, 6), 20.0);
         assert_eq!(nice_step(0.7, 7), 0.1);
         assert!((nice_step(3.3e-4, 6) - 1e-4).abs() < 1e-18);
+    }
+
+    #[test]
+    fn a_short_axis_still_has_two_numbers() {
+        // Residual panels: a small range on both sides of zero with room for two ticks.
+        for k in 100..1000 {
+            let hi = k as f64 / 100.0;
+            let t = linear(-hi, hi, 2, &TickOpts::default()).unwrap();
+            assert!((2..=5).contains(&t.major.len()), "{hi}: {:?}", t.labels);
+        }
+        let t = linear(-1.3, 1.3, 2, &TickOpts::default()).unwrap();
+        assert_eq!(t.labels, ["−1", "0", "1"]);
+        let t = linear(-1.3, 1.3, 2, &TickOpts { sparse: true, ..Default::default() }).unwrap();
+        assert_eq!(t.labels, ["0"]);
     }
 
     #[test]

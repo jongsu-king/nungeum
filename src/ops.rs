@@ -8,10 +8,11 @@
 use crate::error::{NgError, Result};
 use crate::expr::Expr;
 use crate::num;
-use crate::table::{ColData, Table};
+use crate::table::{ColData, Column, Table, sig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -210,6 +211,26 @@ pub enum Step {
         #[serde(default)]
         columns: Option<Vec<String>>,
     },
+    /// One row per value of `by`: the mean of every numeric column under its own
+    /// name, `<column>_sd` (n − 1), `<column>_se`, and the number of rows `n`.
+    Group { by: By },
+}
+
+/// One column name or several.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, expecting = "a column name or a list of column names")]
+pub enum By {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl By {
+    pub fn names(&self) -> &[String] {
+        match self {
+            By::One(s) => std::slice::from_ref(s),
+            By::Many(v) => v,
+        }
+    }
 }
 
 /// Default columns for steps that do not name theirs.
@@ -257,7 +278,7 @@ fn require_finite(name: &str, v: &[f64], op: &str) -> Result<()> {
 fn require_increasing(name: &str, v: &[f64], op: &str) -> Result<()> {
     if v.windows(2).any(|w| w[1] <= w[0]) {
         return Err(NgError::new("data", format!("'{op}' needs x ('{name}') strictly increasing"))
-            .hint("add {\"op\": \"sort\"} before this step; repeated x values must be removed or averaged first"));
+            .hint(format!("add {{\"op\": \"sort\"}} before this step; if x values repeat, {{\"op\": \"group\", \"by\": \"{name}\"}} averages them")));
     }
     Ok(())
 }
@@ -269,6 +290,7 @@ pub fn makes(steps: &[Step], name: &str) -> bool {
         Step::Compute { as_, .. } => as_ == name,
         Step::Baseline { as_, baseline_as, .. } => as_.as_deref() == Some(name) || baseline_as.as_deref() == Some(name),
         Step::Scale { as_, .. } | Step::Smooth { as_, .. } | Step::Derivative { as_, .. } | Step::Integrate { as_, .. } | Step::Normalize { as_, .. } => as_.as_deref() == Some(name),
+        Step::Group { .. } => name == "n" || name.ends_with("_sd") || name.ends_with("_se"),
         Step::Crop { .. } | Step::Filter { .. } | Step::Interpolate { .. } | Step::Sort { .. } | Step::DropMissing { .. } => false,
     })
 }
@@ -299,6 +321,7 @@ pub fn step_name(s: &Step) -> &'static str {
         Step::Interpolate { .. } => "interpolate",
         Step::Sort { .. } => "sort",
         Step::DropMissing { .. } => "drop_missing",
+        Step::Group { .. } => "group",
     }
 }
 
@@ -461,8 +484,13 @@ fn apply_step(t: &mut Table, step: &Step, ctx: &Ctx, notes: &mut Vec<String>) ->
         }
         Step::Interpolate { x, method, n, step, min, max } => {
             let xn = pick_x(t, x, ctx)?;
-            let xv = t.num(&xn)?.to_vec();
+            let mut xv = t.num(&xn)?.to_vec();
             require_finite(&xn, &xv, "interpolate")?;
+            if xv.len() > 1 && xv.windows(2).all(|w| w[1] < w[0]) {
+                t.reorder(&(0..xv.len()).rev().collect::<Vec<_>>());
+                xv.reverse();
+                notes.push(format!("'{xn}' ran from high to low; interpolate turned the rows around"));
+            }
             require_increasing(&xn, &xv, "interpolate")?;
             let lo = min.unwrap_or(xv[0]);
             let hi = max.unwrap_or(xv[xv.len() - 1]);
@@ -551,7 +579,116 @@ fn apply_step(t: &mut Table, step: &Step, ctx: &Ctx, notes: &mut Vec<String>) ->
                 t.retain_rows(&keep);
             }
         }
+        Step::Group { by } => group(t, by.names(), notes)?,
     }
+    Ok(())
+}
+
+/// Replace the rows by one row per distinct value of the `by` columns.
+fn group(t: &mut Table, by: &[String], notes: &mut Vec<String>) -> Result<()> {
+    if by.is_empty() {
+        return Err(NgError::new("spec", "group: `by` names no column"));
+    }
+    let keys: Vec<Column> = by.iter().map(|b| t.col(b).cloned()).collect::<Result<_>>()?;
+    let key = |r: usize| -> Option<Vec<String>> {
+        keys.iter()
+            .map(|c| match &c.data {
+                // Rounding noise must not split a group.
+                ColData::Num(v) => v[r].is_finite().then(|| format!("{:e}", sig(v[r], 12) + 0.0)),
+                ColData::Text(v) => Some(v[r].trim().to_string()).filter(|s| !s.is_empty()),
+            })
+            .collect()
+    };
+    let mut index: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut without = 0;
+    for r in 0..t.n_rows() {
+        match key(r) {
+            Some(k) => {
+                let g = *index.entry(k).or_insert_with(|| {
+                    rows.push(Vec::new());
+                    rows.len() - 1
+                });
+                rows[g].push(r);
+            }
+            None => without += 1,
+        }
+    }
+    if rows.is_empty() {
+        return Err(NgError::new("data", format!("group: '{}' has no values", by.join("', '"))));
+    }
+    // Numbers in increasing order, names as they first appear.
+    let rank: Vec<Vec<f64>> = keys
+        .iter()
+        .map(|c| match &c.data {
+            ColData::Num(v) => rows.iter().map(|g| v[g[0]]).collect(),
+            ColData::Text(v) => {
+                let mut first: HashMap<&str, usize> = HashMap::new();
+                rows.iter().map(|g| *first.entry(v[g[0]].trim()).or_insert(g[0]) as f64).collect()
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|a, b| rank.iter().map(|r| r[*a].total_cmp(&r[*b])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    let rows: Vec<Vec<usize>> = order.into_iter().map(|g| std::mem::take(&mut rows[g])).collect();
+    if without > 0 {
+        notes.push(format!("group left out {without} row(s) without a value in '{}'", by.join("', '")));
+    }
+    let single = rows.iter().filter(|g| g.len() == 1).count();
+    if single > 0 {
+        notes.push(format!("{single} of {} group(s) have a single row, so no standard deviation", rows.len()));
+    }
+    let n: Vec<f64> = rows.iter().map(|g| g.len() as f64).collect();
+    if n.iter().all(|k| *k == n[0]) {
+        notes.push(format!("group: {} rows into {} groups of {}", t.n_rows() - without, rows.len(), n[0]));
+    } else {
+        let (a, b) = num::min_max(&n).unwrap();
+        notes.push(format!("group: {} rows into {} groups of {a} to {b}; see column 'n'", t.n_rows() - without, rows.len()));
+    }
+
+    let names = t.names();
+    let mut cols: Vec<Column> = Vec::new();
+    let mut spread: Vec<Column> = Vec::new();
+    let mut dropped = Vec::new();
+    for c in &t.columns {
+        let is_key = keys.iter().any(|k| k.name == c.name);
+        match &c.data {
+            ColData::Num(v) if !is_key => {
+                let stats: Vec<(f64, f64, usize)> = rows
+                    .iter()
+                    .map(|g| {
+                        let w: Vec<f64> = g.iter().map(|r| v[*r]).filter(|x| x.is_finite()).collect();
+                        (if w.is_empty() { f64::NAN } else { num::mean(&w) }, num::std_dev(&w), w.len())
+                    })
+                    .collect();
+                let holes: usize = rows.iter().zip(&stats).map(|(g, s)| g.len() - s.2).sum();
+                if holes > 0 {
+                    notes.push(format!("group: {holes} missing value(s) of '{}' are not in its mean", c.name));
+                }
+                let made = |tail: &str, v: Vec<f64>| Column { name: format!("{}{tail}", c.name), raw: format!("{}{tail}", c.raw), unit: c.unit.clone(), data: ColData::Num(v) };
+                cols.push(made("", stats.iter().map(|s| s.0).collect()));
+                spread.push(made("_sd", stats.iter().map(|s| s.1).collect()));
+                spread.push(made("_se", stats.iter().map(|s| s.1 / (s.2 as f64).sqrt()).collect()));
+            }
+            ColData::Num(v) => cols.push(Column { data: ColData::Num(rows.iter().map(|g| v[g[0]]).collect()), ..c.clone() }),
+            // Text stays when it says the same throughout each group.
+            ColData::Text(v) if is_key || rows.iter().all(|g| g.iter().all(|r| v[*r] == v[g[0]])) => {
+                cols.push(Column { data: ColData::Text(rows.iter().map(|g| v[g[0]].clone()).collect()), ..c.clone() })
+            }
+            ColData::Text(_) => dropped.push(c.name.clone()),
+        }
+    }
+    if !dropped.is_empty() {
+        notes.push(format!("group dropped text column(s) that differ within a group: {}", dropped.join(", ")));
+    }
+    let clash: Vec<String> = spread.iter().map(|c| c.name.clone()).chain(["n".to_string()]).filter(|m| names.contains(m)).collect();
+    if !clash.is_empty() {
+        return Err(NgError::new("data", format!("group makes the column(s) '{}', which the table already has", clash.join("', '")))
+            .hint("rename them in the file, or group before computing them"));
+    }
+    cols.extend(spread);
+    cols.push(Column { name: "n".into(), raw: "n".into(), unit: None, data: ColData::Num(n) });
+    t.columns = cols;
     Ok(())
 }
 
@@ -578,6 +715,43 @@ pub fn interp_linear_at(x: &[f64], y: &[f64], at: f64) -> Option<f64> {
         }
     }
     None
+}
+
+/// Every x at which the line through the points, in their order, reaches `level`.
+/// A stretch that stays at the level counts once, at its first point.
+pub fn crossings(x: &[f64], y: &[f64], level: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    for i in 0..x.len() {
+        let d = y[i] - level;
+        let before = i.checked_sub(1).map(|k| (x[k], y[k] - level));
+        match before {
+            Some((_, b)) if d == 0.0 && b == 0.0 => {}
+            _ if d == 0.0 => out.push(x[i]),
+            Some((a, b)) if (b < 0.0) != (d < 0.0) && b != 0.0 => out.push(a + (x[i] - a) * (b / (b - d))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every y at which the line through the points passes x = `at`, with the number
+/// of points it stands for: neighbours at the same x are averaged.
+pub fn values_at(x: &[f64], y: &[f64], at: f64) -> Vec<(f64, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < x.len() {
+        if x[i] == at {
+            let run = x[i..].iter().take_while(|v| **v == at).count();
+            out.push((num::mean(&y[i..i + run]), run));
+            i += run;
+            continue;
+        }
+        if i > 0 && x[i - 1] != at && (x[i - 1] < at) != (x[i] < at) {
+            out.push((y[i - 1] + (y[i] - y[i - 1]) * (at - x[i - 1]) / (x[i] - x[i - 1]), 1));
+        }
+        i += 1;
+    }
+    out
 }
 
 fn odd_window(window: usize, n: usize) -> usize {
@@ -1045,6 +1219,75 @@ mod tests {
 
     fn gauss(x: f64, h: f64, c: f64, w: f64) -> f64 {
         h * (-4.0 * 2f64.ln() * (x - c) * (x - c) / (w * w)).exp()
+    }
+
+    #[test]
+    fn crossings_and_values_in_measured_order() {
+        // Up and down again, as in a hysteresis sweep.
+        let (x, y) = ([0.0, 1.0, 2.0, 1.0, 0.0], [-1.0, 1.0, 3.0, -1.0, -3.0]);
+        assert_eq!(crossings(&x, &y, 0.0), [0.5, 1.25]);
+        assert_eq!(crossings(&x, &y, 3.0), [2.0]);
+        assert_eq!(crossings(&x, &y, 3.5), [] as [f64; 0]);
+        assert_eq!(values_at(&x, &y, 0.5), [(0.0, 1), (-2.0, 1)]);
+        assert_eq!(values_at(&x, &y, 2.0), [(3.0, 1)]);
+        assert!(values_at(&x, &y, 2.5).is_empty());
+        // A stretch at the level counts once; repeats of one x are averaged.
+        assert_eq!(crossings(&[0.0, 1.0, 2.0, 3.0], &[1.0, 0.0, 0.0, -1.0], 0.0), [1.0]);
+        assert_eq!(values_at(&[0.0, 1.0, 1.0, 2.0], &[0.0, 1.0, 3.0, 9.0], 1.0), [(2.0, 2)]);
+    }
+
+    #[test]
+    fn group_means_spread_and_order() {
+        let col = |name: &str, data| Column { name: name.into(), unit: None, raw: name.into(), data };
+        let text = |v: &[&str]| ColData::Text(v.iter().map(|s| s.to_string()).collect());
+        let nan = f64::NAN;
+        let table = || Table {
+            columns: vec![
+                col("T", ColData::Num(vec![20.0, 10.0, 0.1 + 0.2, 10.0, 0.3, nan])),
+                col("film", text(&["b", "a", "b", "a", "b", "b"])),
+                col("y", ColData::Num(vec![5.0, 1.0, 7.0, 3.0, nan, 9.0])),
+                col("operator", text(&["x", "x", "x", "z", "x", "x"])),
+            ],
+            ..Default::default()
+        };
+        let num = |t: &Table, c: &str| t.num(c).unwrap().to_vec();
+        let run = |t: &mut Table, s: &str| apply_steps(t, &[serde_json::from_str(s).unwrap()], &Ctx::default());
+
+        let mut t = table();
+        let notes = run(&mut t, r#"{"op": "group", "by": "T"}"#).unwrap();
+        assert_eq!(t.names(), ["T", "film", "y", "y_sd", "y_se", "n"]);
+        assert_eq!((num(&t, "T"), num(&t, "y"), num(&t, "n")), (vec![0.1 + 0.2, 10.0, 20.0], vec![7.0, 2.0, 5.0], vec![2.0, 2.0, 1.0]));
+        assert!((num(&t, "y_sd")[1] - 2f64.sqrt()).abs() < 1e-12 && (num(&t, "y_se")[1] - 1.0).abs() < 1e-12);
+        assert!(num(&t, "y_sd")[0].is_nan() && num(&t, "y_sd")[2].is_nan());
+        for part in ["left out 1 row(s)", "1 missing value(s) of 'y'", "operator", "1 of 3 group(s) have a single row"] {
+            assert!(notes.iter().any(|n| n.contains(part)), "{part}: {notes:?}");
+        }
+
+        // Names keep the order in which they appear; several keys nest.
+        let mut t = table();
+        run(&mut t, r#"{"op": "group", "by": ["film", "T"]}"#).unwrap();
+        let ColData::Text(film) = &t.col("film").unwrap().data else { panic!() };
+        assert_eq!((film.join(""), num(&t, "T")), ("bba".to_string(), vec![0.1 + 0.2, 20.0, 10.0]));
+
+        let mut t = table();
+        assert!(run(&mut t, r#"{"op": "group", "by": "nothing"}"#).is_err());
+        run(&mut t, r#"{"op": "group", "by": "T"}"#).unwrap();
+        assert!(run(&mut t, r#"{"op": "group", "by": "film"}"#).unwrap_err().message.contains("already has"));
+    }
+
+    #[test]
+    fn interpolate_turns_a_falling_x_around() {
+        let mut t = Table::default();
+        t.set_num("x", None, vec![3.0, 2.0, 1.0]);
+        t.set_num("y", None, vec![9.0, 4.0, 1.0]);
+        let step = |s: &str| [serde_json::from_str::<Step>(s).unwrap()];
+        let notes = apply_steps(&mut t, &step(r#"{"op": "interpolate", "step": 0.5}"#), &Ctx::default()).unwrap();
+        assert_eq!((t.num("x").unwrap(), t.num("y").unwrap()), (&[1.0, 1.5, 2.0, 2.5, 3.0][..], &[1.0, 2.5, 4.0, 6.5, 9.0][..]));
+        assert!(notes[0].contains("turned the rows around"));
+        let mut t = Table::default();
+        t.set_num("x", None, vec![1.0, 1.0, 2.0]);
+        let e = apply_steps(&mut t, &step(r#"{"op": "interpolate", "n": 5}"#), &Ctx::default()).unwrap_err();
+        assert!(e.hint.unwrap().contains(r#"{"op": "group", "by": "x"}"#));
     }
 
     #[test]

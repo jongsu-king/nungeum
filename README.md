@@ -12,7 +12,7 @@ The name is Korean for the marks on a ruler or an axis (눈금).
 
 *Drawn from [examples/panels.json](examples/panels.json). All example data is synthetic.*
 
-**Contents:** [Why](#why) · [Install](#install) · [First steps](#first-steps) · [MCP server](#mcp-server) · [Reading files](#reading-files) · [Figures](#figures) · [Fitting](#fitting) · [Peaks and areas](#peaks-and-areas) · [Data steps](#data-steps) · [Reports and errors](#reports-and-errors) · [Accuracy](#accuracy) · [Limits](#limits) · [Development](#development)
+**Contents:** [Why](#why) · [Install](#install) · [First steps](#first-steps) · [MCP server](#mcp-server) · [Reading files](#reading-files) · [Figures](#figures) · [Fitting](#fitting) · [Peaks, areas and single values](#peaks-areas-and-single-values) · [Data steps](#data-steps) · [Reports and errors](#reports-and-errors) · [Accuracy](#accuracy) · [Limits](#limits) · [Development](#development)
 
 ## Why
 
@@ -94,6 +94,7 @@ nungeum plot examples/decay.json
 | `fit REQUEST` | Fit a model to data |
 | `peaks REQUEST` | Find peaks or valleys |
 | `integrate REQUEST` | Areas over x intervals |
+| `values REQUEST` | y at given x, and x where y reaches a value |
 | `transform REQUEST` | Apply data steps, save CSV |
 | `models [MODEL]` | List fit models, or the parameters of one |
 | `schema COMMAND` | JSON Schema of a request |
@@ -110,7 +111,7 @@ Add nungeum to the configuration of any MCP client that starts local servers:
 {"mcpServers": {"nungeum": {"command": "/path/to/nungeum", "args": ["mcp"]}}}
 ```
 
-The tools are `inspect`, `plot`, `fit`, `peaks`, `integrate`, `transform`, `models` and `guide`. They take the same JSON as the command line. `plot` and `fit` also return a preview image. Use absolute file paths, because the working folder of the server is up to the client.
+The tools are `inspect`, `plot`, `fit`, `peaks`, `integrate`, `values`, `transform`, `models` and `guide`. They take the same JSON as the command line. `plot` and `fit` also return a preview image. Use absolute file paths, because the working folder of the server is up to the client.
 
 The server runs on your computer and makes no network requests. It reads the files named in a request and writes the files named in `output`, with the rights of the user who started it.
 
@@ -198,6 +199,7 @@ The values can come in three forms:
 | A matrix in the request, one inner array per y | `"x": [1, 2, 3], "y": [10, 20], "z": [[1, 2, 3], [4, null, 6]]` |
 
 - `z` beside `x` and `y` is the color scale: `label`, `min`, `max`, `scale` (`"log"`), ticks and `format`.
+- A log scale has no color for values at or below zero. They stay blank with a warning, or take the lowest color with `"nonpositive": "lowest"`; `"blank"` keeps them blank without the warning.
 - `colormap` is `viridis` (default), `plasma`, `inferno`, `grayscale` or `coolwarm`, reversed with `-r`, or a list of colors. `coolwarm` is centered on zero when the values have both signs.
 - `show_values` writes the number into each cell. `colorbar: false` leaves out the bar.
 - Text positions become categories. Cells of an uneven grid meet halfway between points. Empty cells stay blank, and values at the same point are averaged; the report says so.
@@ -326,7 +328,9 @@ In JSON, write each backslash twice: `"2\\theta"`.
 | `sine` | `y0`, `amplitude`, `frequency`, `phase` |
 | `expr` | your own names, from the formula in `expr` |
 
-Join models with `+`, and repeat one with a number: `"2 lorentzian + constant"`. Parameters are then named after the component, such as `lorentzian2_center`. `nungeum models "2 lorentzian + constant"` lists them.
+Join models with `+`, and repeat one with a number: `"2 lorentzian + constant"`. Parameters are then named after the component, such as `lorentzian2_center`; the short name `center` is enough when only one component has it. `nungeum models "2 lorentzian + constant"` lists them.
+
+A sum has one constant background. In `"2 exp_decay + constant"` both `y0` are held at 0 and `constant1_c` is fitted; a note says so. The report of several `exp_decay` includes their mean lifetimes, as for `biexp_decay`.
 
 Your own formula:
 
@@ -341,6 +345,21 @@ Your own formula:
 ```
 
 `yerr` names a column of 1σ uncertainties and makes the fit weighted. Errors are scaled by the reduced chi-square unless `absolute_sigma` is `true`. `predict` evaluates the fitted curve at given x values.
+
+Raw counts, such as photons or detector counts, need no `yerr`. `"weights": "poisson"` weights each point by its expected count, and the reduced chi-square then tells whether the model fits:
+
+```json
+{
+  "data": "spectrum.csv",
+  "model": "2 gaussian + linear",
+  "range": [13, 16],
+  "weights": "poisson",
+  "figure": {"y": {"label": "Counts", "scale": "log"}},
+  "output": "out/counts.png"
+}
+```
+
+`figure` changes the look of the picture: `x` and `y` (a label or an [axis](#axes) object), `title`, `legend`, `preset`, `width`, `height`, `unit`, `dpi` and `style`. With `weights`, the lower panel shows residuals in units of their uncertainty.
 
 ### Reading the answer
 
@@ -360,6 +379,7 @@ Shortened answer of `nungeum fit '{"data": "examples/decay.csv", "y": "PL", "yer
 - `stderr` is one standard error; `ci95` is the 95% confidence interval.
 - `warnings` lists reasons to distrust the numbers. Pass them on with the result.
 - A high R² alone does not show that the model is right. Look at the residuals.
+- Without `yerr` or `weights`, chi-square is in units of y² and says nothing by itself.
 
 ### Global fits
 
@@ -383,7 +403,7 @@ Several datasets can be fitted at once with parameters in common. Here three fil
 - `sharing_test` compares the result with separate fits (F test, or chi-square with `absolute_sigma`) and lists the separate values. A small `p` means the datasets do not agree on the shared parameters, and gives a warning.
 - Without `yerr`, a dataset with much larger y values dominates; the report says so.
 
-## Peaks and areas
+## Peaks, areas and single values
 
 ```json
 {
@@ -396,6 +416,14 @@ Several datasets can be fitted at once with parameters in common. Here three fil
 `peaks` returns position, height, prominence and width at half prominence. Without `min_prominence`, the threshold is taken from the noise and ripple around each peak. That default favors few false peaks and can miss weak ones; the report says how many maxima were left out. Other options are `min_height`, `min_distance`, `max_peaks` and `valleys`.
 
 `integrate` takes `ranges`, a list of `[from, to]` intervals, and uses the trapezoid rule.
+
+`values` reads numbers off a curve. This gives the current density at 0 V and the voltage where the current crosses zero:
+
+```json
+{"data": "iv.csv", "x": "Voltage", "y": "Light", "at": 0, "level": 0}
+```
+
+`at` and `level` take a number or a list, and `y` can be a list of columns. Every crossing is listed, in the order measured, so both directions of a sweep appear. The highest and lowest points are given too. Values between points come from a straight line, so smooth noisy data first or fit a model.
 
 ## Data steps
 
@@ -413,7 +441,9 @@ Used as `transform` in a series and as `steps` in `fit`, `peaks`, `integrate` an
 | `derivative` | First or second derivative | `order` |
 | `integrate` | Running integral | |
 | `interpolate` | Even x grid | `method`, `n` or `step` |
-| `sort`, `drop_missing` | Order rows, drop gaps | `by`, `columns` |
+| `sort` | Order rows, by x unless told otherwise | `by`, `descending` |
+| `drop_missing` | Drop rows with gaps | `columns` |
+| `group` | One row per value of a column, with means and spreads | `by` (a column or a list) |
 
 ```json
 {
@@ -430,6 +460,21 @@ Put column names with spaces or symbols in backticks inside a formula. Condition
 
 A column made by a step can be used as `x`, `y` or `z` like any other.
 
+`group` averages repeated measurements. Each numeric column keeps its name and holds the mean; `PCE_sd` is the standard deviation (n − 1), `PCE_se` the standard error, and `n` the number of rows:
+
+```json
+{
+  "data": "batch.csv",
+  "series": [
+    {
+      "type": "bar", "x": "Treatment", "y": "PCE", "yerr": "PCE_sd",
+      "transform": [{"op": "group", "by": "Treatment"}]
+    }
+  ],
+  "output": "out/batch.png"
+}
+```
+
 ## Reports and errors
 
 `plot` returns the size, the data sources with their SHA-256, and for each panel the axes, legend position and series. `points_outside_axes` counts data hidden by the axis limits. `diagnostics` holds what to fix (`warning`) or to know (`info`):
@@ -437,10 +482,12 @@ A column made by a step can be used as `x`, `y` or `z` like any other.
 | About | Codes |
 |---|---|
 | Text | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
-| Legend and notes | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
+| Legend and notes | `legend_on_data`, `legend_on_annotation`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
 | Data | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `level_not_reached`, `no_room_for_labels`, `nothing_to_draw`, `empty_series`, `empty_panel` |
 | Look | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
 | Fit | `fit_warning` |
+
+`fit` puts doubts about the numbers in `warnings`, and problems of its picture in `diagnostics`.
 
 Errors are JSON too, with the place and, where possible, a suggestion:
 
@@ -458,6 +505,8 @@ Exit status: 0 done, 1 failed, 2 bad request.
 **Against SciPy.** Six fits (two Gaussians on a line, weighted exponential with relative and with absolute errors, pseudo-Voigt, logistic, sine) were compared with `scipy.optimize.curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%. Another 200 fits (Lorentzian, biexponential, stretched exponential, power law, Hill; 40 random curves each) reached the same minimum, with standard errors within 0.05%.
 
 **Global fits against SciPy.** Six synthetic cases (2 to 6 datasets) agreed with `scipy.optimize.least_squares`: parameters within 1e-5 standard errors, standard errors within 0.04%. In 400 simulated cases where sharing was correct, `p` fell below 0.05 in 5% of them.
+
+**Count weights against maximum likelihood.** 120 simulated decays and peaks with Poisson noise gave the parameters of greatest likelihood found by a separate search with SciPy, to within 1e-4 standard errors. The reduced chi-square averaged 1.00.
 
 **Contours against matplotlib and SciPy.** On four synthetic grids (saddles, missing values, log axes) the lines were as many as those of contourpy and lay on them to the rounding of the file, and the filled areas agreed to 1e-4 of the panel. Interpolated values matched `scipy.interpolate.griddata` with `rescale=True` to the resolution of the colors.
 

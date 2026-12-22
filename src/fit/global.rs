@@ -4,6 +4,7 @@
 use super::*;
 
 /// One dataset of a global fit.
+#[derive(Clone)]
 pub struct Set {
     pub label: String,
     pub x: Vec<f64>,
@@ -18,6 +19,14 @@ pub struct GlobalResult {
     /// Parameter values of each dataset, in the order of `model.names`.
     pub values: Vec<Vec<f64>>,
     pub report: Value,
+}
+
+impl GlobalResult {
+    fn add(&mut self, list: &str, text: &str) {
+        let mut v = self.report[list].as_array().cloned().unwrap_or_default();
+        v.push(json!(text));
+        self.report[list] = json!(v);
+    }
 }
 
 struct Points {
@@ -74,17 +83,73 @@ impl Residuals for Joint<'_> {
     }
 }
 
+/// `fit_counts` for several datasets.
+fn global_counts(sets: &[Set], shared: &[String], weights: Weights, spec: &FitSpec) -> Result<GlobalResult> {
+    let mut spec = FitSpec { weights: None, absolute_sigma: true, ..spec.clone() };
+    let mut sets = sets.to_vec();
+    for (d, s) in sets.iter_mut().enumerate() {
+        s.sigma = Some(first_sigma(&s.y, s.sigma.as_deref()).map_err(|e| if e.code == "data" { e.at(format!("datasets[{d}]")) } else { e })?);
+    }
+    let mut r = fit_joint(&sets, shared, &spec)?;
+    let mut settled = false;
+    for _ in 0..COUNT_ROUNDS {
+        for (d, s) in sets.iter_mut().enumerate() {
+            s.sigma = Some(weights.sigma(&s.x.iter().map(|x| r.model.eval(*x, &r.values[d])).collect::<Vec<_>>()));
+            for (n, v) in r.model.names.iter().zip(&r.values[d]) {
+                if shared.contains(n) {
+                    spec.params.insert(n.clone(), restart(spec.params.get(n), *v));
+                } else {
+                    // What an entry says about a parameter replaces what the request says.
+                    s.params.insert(n.clone(), restart(s.params.get(n).or(spec.params.get(n)), *v));
+                }
+            }
+        }
+        let next = fit_joint(&sets, shared, &spec)?;
+        let stderr = |d: usize, j: usize| {
+            let n = &next.model.names[j];
+            let own = &next.report["datasets"][d]["params"][n]["stderr"];
+            own.as_f64().or(next.report["shared"][n]["stderr"].as_f64())
+        };
+        let change = (0..sets.len()).map(|d| moved(&next.values[d], &r.values[d], |j| stderr(d, j))).fold(0.0, f64::max);
+        r = next;
+        settled = change < COUNT_TOLERANCE;
+        if settled {
+            break;
+        }
+    }
+    r.add("notes", COUNTS_NOTE);
+    if !settled {
+        r.add("warnings", COUNTS_UNSETTLED);
+    }
+    Ok(r)
+}
+
 /// Fit `spec.model` to all `sets`; the parameters in `shared` take one value.
 pub fn fit_global(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<GlobalResult> {
     let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
-    let np = model.names.len();
-    let mut is_shared = vec![false; np];
-    for (i, s) in shared.iter().enumerate() {
-        let j = model.names.iter().position(|n| n == s).ok_or_else(|| {
-            NgError::new("spec", format!("`shared` names '{s}', which is not a parameter of this model")).hint(choices_hint(s, "parameters", &model.names)).at(format!("shared[{i}]"))
-        })?;
-        is_shared[j] = true;
+    let shared = shared.iter().enumerate().map(|(i, s)| Ok(model.names[model.place(s, "shared").map_err(|e| e.at(format!("shared[{i}]")))?].clone())).collect::<Result<Vec<_>>>()?;
+    let mut sets = sets.to_vec();
+    let mut chosen = shared.clone();
+    for (d, s) in sets.iter_mut().enumerate() {
+        s.params = model.full_names(&s.params).map_err(|e| e.at(format!("datasets[{d}]")))?;
+        chosen.extend(s.params.keys().cloned());
     }
+    let (spec, note) = spec.tidy(&model, &chosen)?;
+    let mut r = match spec.weights {
+        Some(w) => global_counts(&sets, &shared, w, &spec),
+        None => fit_joint(&sets, &shared, &spec),
+    }?;
+    if let Some(note) = note {
+        r.add("notes", &note);
+    }
+    Ok(r)
+}
+
+/// `fit_global` for a tidy request, with the weights as given.
+fn fit_joint(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<GlobalResult> {
+    let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
+    let np = model.names.len();
+    let is_shared: Vec<bool> = model.names.iter().map(|n| shared.contains(n)).collect();
     if sets.iter().any(|s| s.sigma.is_some()) && sets.iter().any(|s| s.sigma.is_none()) {
         return Err(NgError::new("spec", "some datasets have `yerr` and others do not, so their weights cannot be compared").hint("give `yerr` for every dataset or for none"));
     }
@@ -101,10 +166,8 @@ pub fn fit_global(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<Glo
             e.at(format!("datasets[{d}]{inner}"))
         };
         for k in s.params.keys() {
-            match model.names.iter().position(|n| n == k) {
-                None => return Err(at(NgError::new("spec", format!("`params` names '{k}', which is not a parameter of this model")).hint(choices_hint(k, "parameters", &model.names)))),
-                Some(j) if is_shared[j] => return Err(at(NgError::new("spec", format!("'{k}' is shared, so it cannot be set for one dataset")).hint("put it in the `params` beside `model`"))),
-                _ => {}
+            if shared.contains(k) {
+                return Err(at(NgError::new("spec", format!("'{k}' is shared, so it cannot be set for one dataset")).hint("put it in the `params` beside `model`")));
             }
         }
         let mut one = spec.clone();
@@ -119,10 +182,13 @@ pub fn fit_global(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<Glo
         specs.push(one);
     }
     if !weighted {
-        let span: Vec<f64> = points.iter().map(|p| num::min_max(&p.y).map(|(a, b)| b - a).unwrap_or(0.0)).collect();
-        let (a, b) = num::min_max(&span).unwrap_or((0.0, 0.0));
+        if points.iter().all(|p| counts_note(&p.y).is_some()) {
+            notes.extend(counts_note(&points[0].y));
+        }
+        let spans: Vec<f64> = points.iter().map(|p| span(&p.y)).collect();
+        let (a, b) = num::min_max(&spans).unwrap_or((0.0, 0.0));
         if a > 0.0 && b / a > 10.0 {
-            let k = span.iter().position(|v| *v == b).unwrap();
+            let k = spans.iter().position(|v| *v == b).unwrap();
             notes.push(format!("without `yerr`, every point counts the same in y units, so '{}', whose y range is {} times the smallest, dominates the shared parameters; give `yerr` or normalize the data if that is not wanted", sets[k].label, sig(b / a, 3)));
         }
     }
@@ -174,7 +240,7 @@ pub fn fit_global(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<Glo
                 s.params.insert(name.clone(), Value::Object(o));
             }
         }
-        fit(&sets[d].x, &sets[d].y, sets[d].sigma.as_deref(), &s).ok()
+        fit_once(&sets[d].x, &sets[d].y, sets[d].sigma.as_deref(), &s).ok()
     };
     let first: Vec<Option<FitResult>> = (0..sets.len()).map(|d| alone(d, &|_| None)).collect();
     let given = common.iter().all(|j| spec.params.get(&model.names[*j]).is_some_and(|v| parse_param("", v).is_ok_and(|p| p.init.is_some())));
@@ -244,10 +310,12 @@ pub fn fit_global(sets: &[Set], shared: &[String], spec: &FitSpec) -> Result<Glo
     if !out.converged {
         warnings.push(format!("not converged: {}", out.message));
     }
+    let widest = |f: &dyn Fn(&Points) -> f64| points.iter().map(f).fold(0.0, f64::max);
+    let (xs, ys) = (widest(&|p| span(&p.x)), widest(&|p| span(&p.y)));
     let reports: Vec<Value> = (0..total)
         .map(|i| {
             let se = place[i].and_then(|k| cov.as_ref().map(|c| c[k * nf + k])).filter(|v| *v >= 0.0 && v.is_finite()).map(f64::sqrt);
-            param_report(&name(i), p[i], (lo[i], hi[i]), fixed[i], se, tcrit, &mut warnings)
+            param_report(&name(i), p[i], (lo[i], hi[i]), fixed[i], se, tcrit, yard(&model, owner[i].1, xs, ys), &mut warnings)
         })
         .collect();
     if cov.is_none() {
@@ -413,6 +481,21 @@ mod tests {
         let (good, bad) = (p(&[12.0, 12.0, 12.0]), p(&[10.0, 12.0, 15.0]));
         assert!(good["sharing_test"]["p"].as_f64().unwrap() > 0.001 && good["warnings"].as_array().unwrap().is_empty(), "{good}");
         assert!(bad["sharing_test"]["p"].as_f64().unwrap() < 1e-6 && !bad["warnings"].as_array().unwrap().is_empty(), "{bad}");
+    }
+
+    #[test]
+    fn short_names_and_spare_constants() {
+        let s = decays(&[12.0, 12.0, 12.0], 0.05);
+        let one = fit_global(&s, &["tau".into()], &spec()).unwrap();
+        let two = |shared: &str, sets: &[Set]| fit_global(sets, &[shared.into()], &FitSpec { model: "exp_decay + constant".into(), ..spec() }).unwrap();
+        let g = two("tau", &s);
+        let (a, b) = (&g.report["shared"]["exp_decay1_tau"], &one.report["shared"]["tau"]);
+        assert!((a["value"].as_f64().unwrap() / b["value"].as_f64().unwrap() - 1.0).abs() < 1e-5 && (a["stderr"].as_f64().unwrap() / b["stderr"].as_f64().unwrap() - 1.0).abs() < 1e-3, "{a} {b}");
+        assert_eq!((&g.report["n_free"], g.values[0][0]), (&one.report["n_free"], 0.0));
+        assert!(g.report["notes"].to_string().contains("exp_decay1_y0 held at 0"));
+        // Sharing one of the constants means that this one is wanted.
+        let g = two("y0", &s);
+        assert!(g.values[0][0] != 0.0 && g.values[0][3] == 0.0);
     }
 
     #[test]

@@ -137,6 +137,27 @@ fn kind_eval(kind: Kind, x: f64, p: &[f64]) -> f64 {
     }
 }
 
+/// The formula of one component of a sum, with its parameters named as in the report.
+fn prefixed(formula: &str, params: &[String], label: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in formula.chars().chain([' ']) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        if params.contains(&word) {
+            out.push_str(label);
+            out.push('_');
+        }
+        out.push_str(&word);
+        word.clear();
+        out.push(c);
+    }
+    out.truncate(out.len() - 1);
+    out
+}
+
 #[derive(Debug, Clone)]
 struct Comp {
     kind: Kind,
@@ -268,8 +289,8 @@ impl Model {
                     for p in &pn {
                         names.push(if single { p.clone() } else { format!("{label}_{p}") });
                     }
+                    formulas.push(if single { formula } else { prefixed(&formula, &pn, &label) });
                     comps.push(Comp { kind: *kind, off, n: pn.len(), label });
-                    formulas.push(formula);
                 }
             }
         }
@@ -279,14 +300,72 @@ impl Model {
                 return Err(NgError::new("spec", format!("parameter name '{n}' appears twice in the model")));
             }
         }
+        let label = comps.iter().map(|c| c.label.clone()).collect::<Vec<_>>().join(" + ");
+        let model = Model { comps, names, expr: compiled, label, formula: formulas.join("  +  "), notes };
         for key in user_params.keys() {
-            if !names.contains(key) {
-                return Err(NgError::new("spec", format!("`params` names '{key}', which is not a parameter of this model"))
-                    .hint(choices_hint(key, "parameters", &names)));
+            model.place(key, "params")?;
+        }
+        Ok(model)
+    }
+
+    /// Place of the parameter a caller calls `key`. In a sum, `center` is
+    /// enough when only one component has a center.
+    fn place(&self, key: &str, field: &str) -> Result<usize> {
+        if let Some(j) = self.names.iter().position(|n| n == key) {
+            return Ok(j);
+        }
+        let same: Vec<usize> = self
+            .comps
+            .iter()
+            .filter(|c| c.kind != Kind::Expr)
+            .flat_map(|c| (c.off..c.off + c.n).filter(|j| self.names[*j].strip_prefix(c.label.as_str()).and_then(|r| r.strip_prefix('_')) == Some(key)))
+            .collect();
+        match same[..] {
+            [j] => Ok(j),
+            [] => Err(NgError::new("spec", format!("`{field}` names '{key}', which is not a parameter of this model")).hint(choices_hint(key, "parameters", &self.names))),
+            _ => {
+                let list = same.iter().map(|j| self.names[*j].as_str()).collect::<Vec<_>>().join(", ");
+                Err(NgError::new("spec", format!("`{field}` names '{key}', which {} components of this model have", same.len())).hint(format!("name them one by one: {list}")))
             }
         }
-        let label = comps.iter().map(|c| c.label.clone()).collect::<Vec<_>>().join(" + ");
-        Ok(Model { comps, names, expr: compiled, label, formula: formulas.join("  +  "), notes })
+    }
+
+    /// `params` with every name written out.
+    fn full_names(&self, params: &Map<String, Value>) -> Result<Map<String, Value>> {
+        let mut out = Map::new();
+        for (k, v) in params {
+            let name = &self.names[self.place(k, "params")?];
+            if out.insert(name.clone(), v.clone()).is_some() {
+                return Err(NgError::new("spec", format!("`params` sets '{name}' twice")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Constants that only repeat another one. In a sum every decay brings its
+    /// own background `y0`, but the data determine just their total. One stays
+    /// free: one that `chosen` names, or else that of a background component.
+    fn spare_constants(&self, params: &Map<String, Value>, chosen: &[String]) -> Vec<usize> {
+        let fixed = |j: usize| params.get(&self.names[j]).is_some_and(|v| parse_param("", v).is_ok_and(|p| p.fixed));
+        let named = |j: usize| params.contains_key(&self.names[j]) || chosen.contains(&self.names[j]);
+        let mut all: Vec<(u8, usize)> = self
+            .comps
+            .iter()
+            .filter_map(|c| match c.kind {
+                // Its two levels move together; with one of them fixed nothing is left over.
+                Kind::Logistic if fixed(c.off + 1) => None,
+                Kind::Logistic => Some((0, c.off)),
+                k if is_baseline(k) => Some((1, c.off)),
+                Kind::ExpDecay | Kind::BiExp | Kind::Stretched | Kind::Sine => Some((2, c.off)),
+                _ => None,
+            })
+            .filter(|(_, j)| !fixed(*j))
+            .collect();
+        all.sort();
+        let keep = all.iter().position(|(_, j)| named(*j)).unwrap_or(0);
+        let mut spare: Vec<usize> = all.iter().enumerate().filter(|(i, (_, j))| *i != keep && !named(*j)).map(|(_, (_, j))| *j).collect();
+        spare.sort();
+        spare
     }
 
     fn eval_comp_at(&self, c: &Comp, x: f64, p: &[f64]) -> f64 {
@@ -347,9 +426,111 @@ pub struct FitSpec {
     /// rescaled by the reduced chi-square. Default false.
     #[serde(default)]
     pub absolute_sigma: bool,
+    /// `"poisson"` for raw counts: each point is weighted by its expected count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Weights>,
     /// Iteration limit (default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iter: Option<usize>,
+}
+
+/// Uncertainties that follow from the kind of data.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Weights {
+    /// Counts (photons, X-ray detector): σ² is the expected count, taken from the fit itself.
+    Poisson,
+}
+
+impl Weights {
+    /// Uncertainties where the expected values are `y`.
+    pub fn sigma(self, y: &[f64]) -> Vec<f64> {
+        y.iter().map(|v| v.max(0.1).sqrt()).collect()
+    }
+}
+
+/// Before the first fit the counts themselves stand in for the expected values.
+fn first_sigma(y: &[f64], sigma: Option<&[f64]>) -> Result<Vec<f64>> {
+    if sigma.is_some() {
+        return Err(NgError::new("spec", "`weights` and `yerr` both say how to weight the points").hint("keep one of them").at("weights"));
+    }
+    if let Some(v) = y.iter().copied().filter(|v| *v < 0.0).min_by(f64::total_cmp) {
+        return Err(NgError::new("data", format!("`weights`: \"poisson\" needs counts, but y goes down to {}", sig(v, 4)))
+            .hint("fit the raw counts and describe the background in the model (\"… + constant\") instead of subtracting it first")
+            .at("weights"));
+    }
+    Ok(y.iter().map(|v| v.max(1.0).sqrt()).collect())
+}
+
+/// Largest change between two sets of parameters, in units of their standard errors.
+fn moved(a: &[f64], b: &[f64], stderr: impl Fn(usize) -> Option<f64>) -> f64 {
+    (0..a.len()).map(|j| (a[j] - b[j]).abs() / stderr(j).filter(|s| *s > 0.0).unwrap_or(1e-3 * a[j].abs().max(1e-12))).fold(0.0, f64::max)
+}
+
+/// Fit counts: fit, take σ² from the fitted curve, and repeat until nothing
+/// moves. At that point the result is the one of greatest Poisson likelihood.
+fn fit_counts(x: &[f64], y: &[f64], sigma: Option<&[f64]>, weights: Weights, spec: &FitSpec) -> Result<FitResult> {
+    let spec = FitSpec { weights: None, absolute_sigma: true, ..spec.clone() };
+    let mut r = fit_once(x, y, Some(&first_sigma(y, sigma)?), &spec)?;
+    let mut settled = false;
+    for _ in 0..COUNT_ROUNDS {
+        let fitted: Vec<f64> = x.iter().map(|x| r.eval(*x)).collect();
+        let mut next = fit_once(x, y, Some(&weights.sigma(&fitted)), &spec.starting_at(&r.model, &r.values))?;
+        let d = moved(&next.values, &r.values, |j| next.report.params[&next.model.names[j]]["stderr"].as_f64());
+        next.report.iterations += r.report.iterations;
+        next.report.notes = std::mem::take(&mut r.report.notes);
+        r = next;
+        settled = d < COUNT_TOLERANCE;
+        if settled {
+            break;
+        }
+    }
+    r.report.notes.push(COUNTS_NOTE.into());
+    if !settled {
+        r.report.warnings.push(COUNTS_UNSETTLED.into());
+    }
+    Ok(r)
+}
+
+const COUNT_ROUNDS: usize = 30;
+const COUNT_TOLERANCE: f64 = 1e-3;
+const COUNTS_NOTE: &str = "weighted as counts: σ² is the fitted value, found by repeating the fit (Poisson maximum likelihood)";
+const COUNTS_UNSETTLED: &str = "the count weights did not settle, which happens when the model does not suit the data; check the residuals";
+
+impl FitSpec {
+    /// The same fit started from parameters already found; limits and fixed values stay.
+    pub fn starting_at(&self, model: &Model, values: &[f64]) -> FitSpec {
+        let mut s = self.tidy(model, &[]).map_or_else(|_| self.clone(), |t| t.0);
+        s.params = model.names.iter().zip(values).map(|(n, v)| (n.clone(), restart(s.params.get(n), *v))).collect();
+        s
+    }
+
+    /// The same request with parameter names written out and spare constants
+    /// held at zero, and a note about those.
+    fn tidy(&self, model: &Model, chosen: &[String]) -> Result<(FitSpec, Option<String>)> {
+        let mut s = FitSpec { params: model.full_names(&self.params)?, ..self.clone() };
+        let spare = model.spare_constants(&s.params, chosen);
+        let list = spare.iter().map(|j| model.names[*j].as_str()).collect::<Vec<_>>().join(", ");
+        for j in &spare {
+            s.params.insert(model.names[*j].clone(), json!({"init": 0.0, "fixed": true}));
+        }
+        let note = (!spare.is_empty()).then(|| format!("{list} held at 0: the data determine only one constant background in this sum"));
+        Ok((s, note))
+    }
+}
+
+fn restart(given: Option<&Value>, v: f64) -> Value {
+    let mut o = given.and_then(|g| g.as_object()).cloned().unwrap_or_default();
+    o.retain(|k, _| !matches!(k.as_str(), "init" | "value" | "initial" | "guess"));
+    o.insert("init".into(), json!(v));
+    Value::Object(o)
+}
+
+/// Raw counts fitted without weights: small values hardly matter, and chi-square says nothing.
+fn counts_note(y: &[f64]) -> Option<String> {
+    let top = y.iter().copied().fold(0.0, f64::max);
+    (y.len() >= 10 && top >= 100.0 && y.iter().all(|v| *v >= 0.0 && v.fract() == 0.0))
+        .then(|| "y looks like raw counts; with \"weights\": \"poisson\" small counts keep their proper weight and the reduced chi-square tells whether the model fits".into())
 }
 
 /// Schema-only description of one entry of `params`.
@@ -534,6 +715,9 @@ fn guess(model: &Model, x: &[f64], y: &[f64], given: &dyn Fn(&str) -> Option<f64
     let peaks_n = model.comps.iter().filter(|c| is_peak(c.kind)).count();
     let has_base = model.comps.iter().any(|c| is_baseline(c.kind));
     let all_poly = model.comps.iter().all(|c| is_baseline(c.kind));
+    let decaying = model.comps.iter().any(|c| matches!(c.kind, Kind::ExpDecay | Kind::BiExp | Kind::Stretched));
+    let decays = model.comps.iter().filter(|c| c.kind == Kind::ExpDecay).count();
+    let mut decay_i = 0;
 
     // Pure polynomial models have a closed-form solution.
     if all_poly {
@@ -613,6 +797,8 @@ fn guess(model: &Model, x: &[f64], y: &[f64], given: &dyn Fn(&str) -> Option<f64
                     0.0
                 } else if peaks_n > 0 {
                     0.5 * (y0 + y1)
+                } else if decaying {
+                    y1
                 } else {
                     num::mean(y)
                 };
@@ -625,6 +811,9 @@ fn guess(model: &Model, x: &[f64], y: &[f64], given: &dyn Fn(&str) -> Option<f64
                 } else if peaks_n > 0 {
                     p[o] = y0 - slope * x0;
                     p[o + 1] = slope;
+                } else if decaying {
+                    p[o] = y1;
+                    p[o + 1] = 0.0;
                 } else if let Some(poly) = num::polyfit(x, y, None, 1) {
                     let m = poly.monomial();
                     p[o] = m[0];
@@ -658,6 +847,14 @@ fn guess(model: &Model, x: &[f64], y: &[f64], given: &dyn Fn(&str) -> Option<f64
                 }
                 let amp = amp0 * (xlo / tau).exp().min(1e30);
                 match c.kind {
+                    Kind::ExpDecay if decays > 1 => {
+                        // Several of them start spread around the overall lifetime.
+                        let t = tau * 6f64.powf(decay_i as f64 / (decays - 1) as f64) / 3.0;
+                        p[o] = yinf;
+                        p[o + 1] = amp0 / decays as f64 * (xlo / t).exp().min(1e30);
+                        p[o + 2] = t;
+                        decay_i += 1;
+                    }
                     Kind::ExpDecay => {
                         p[o] = yinf;
                         p[o + 1] = amp;
@@ -1019,8 +1216,42 @@ fn starting_values(model: &Model, params: &Map<String, Value>, x: &[f64], y: &[f
     Ok(Start { p0, lo, hi, fixed })
 }
 
+/// What the standard error of a parameter is measured against.
+#[derive(Clone, Copy)]
+enum Yard {
+    /// A size, such as a height or a lifetime: its own value.
+    Value,
+    /// A place or a level, for which zero is a value like any other: a length on that scale.
+    Span(f64, &'static str),
+    /// A parameter of the caller's formula, which may be either.
+    Unknown,
+    /// Background terms say little by themselves.
+    Free,
+}
+
+fn yard(model: &Model, j: usize, x: f64, y: f64) -> Yard {
+    let c = model.comps.iter().find(|c| j >= c.off && j < c.off + c.n).unwrap();
+    if c.kind == Kind::Expr {
+        return Yard::Unknown;
+    }
+    if is_baseline(c.kind) {
+        return Yard::Free;
+    }
+    match info(c.kind).map(|k| k.params[j - c.off]) {
+        Some("center" | "x0") => Yard::Span(x, "the x range of the data"),
+        Some("y0" | "bottom" | "top") => Yard::Span(y, "the y range of the data"),
+        Some("eta") => Yard::Span(0.5, "half of its range from 0 to 1"),
+        Some("phase") => Yard::Span(std::f64::consts::FRAC_PI_2, "a quarter turn"),
+        _ => Yard::Value,
+    }
+}
+
+fn span(v: &[f64]) -> f64 {
+    num::min_max(v).map_or(0.0, |(a, b)| b - a)
+}
+
 /// One parameter of the report; adds what is doubtful about it to `warnings`.
-fn param_report(name: &str, p: f64, (lo, hi): (f64, f64), fixed: bool, stderr: Option<f64>, tcrit: f64, warnings: &mut Vec<String>) -> Value {
+fn param_report(name: &str, p: f64, (lo, hi): (f64, f64), fixed: bool, stderr: Option<f64>, tcrit: f64, yard: Yard, warnings: &mut Vec<String>) -> Value {
     let at_bound = if fixed {
         None
     } else if p <= lo {
@@ -1038,14 +1269,13 @@ fn param_report(name: &str, p: f64, (lo, hi): (f64, f64), fixed: bool, stderr: O
             sig(p, 6)
         ));
     }
-    if let Some(se) = stderr {
-        if at_bound.is_none() && p != 0.0 && se > p.abs() {
-            warnings.push(format!(
-                "'{}' is not determined by the data: its standard error ({}) is larger than its value ({})",
-                name,
-                sig(se, 3),
-                sig(p, 4)
-            ));
+    if let (Some(se), None) = (stderr, at_bound) {
+        let (e, v) = (sig(se, 3), sig(p, 4));
+        match yard {
+            Yard::Value if p != 0.0 && se > p.abs() => warnings.push(format!("'{name}' is not determined by the data: its standard error ({e}) is larger than its value ({v})")),
+            Yard::Unknown if p != 0.0 && se > p.abs() => warnings.push(format!("'{name}' cannot be told from zero: its standard error ({e}) is larger than its value ({v})")),
+            Yard::Span(s, what) if se > s => warnings.push(format!("'{name}' is not determined by the data: its standard error ({e}) is larger than {what}")),
+            _ => {}
         }
     }
     let rep = ParamReport {
@@ -1158,11 +1388,29 @@ fn derived_values(model: &Model, p: &[f64], free: &[usize], cov: Option<&[f64]>)
             _ => {}
         }
     }
+    let decays: Vec<usize> = model.comps.iter().filter(|c| c.kind == Kind::ExpDecay).map(|c| c.off).collect();
+    if decays.len() > 1 {
+        let sum = |q: &[f64], k: i32| decays.iter().map(|o| q[o + 1] * q[o + 2].powi(k)).sum::<f64>();
+        add_derived("tau_avg_amplitude".into(), &|q| sum(q, 1) / sum(q, 0));
+        add_derived("tau_avg_intensity".into(), &|q| sum(q, 2) / sum(q, 1));
+    }
     derived
 }
 
 /// Fit `spec.model` to (x, y). `sigma` are 1σ uncertainties of y.
 pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec) -> Result<FitResult> {
+    let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
+    let (spec, note) = spec.tidy(&model, &[])?;
+    let mut r = match spec.weights {
+        Some(w) => fit_counts(x_in, y_in, sigma_in, w, &spec),
+        None => fit_once(x_in, y_in, sigma_in, &spec),
+    }?;
+    r.report.notes.extend(note);
+    Ok(r)
+}
+
+/// `fit` for a tidy request, with the weights as given.
+fn fit_once(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec) -> Result<FitResult> {
     let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
     let np = model.names.len();
 
@@ -1173,6 +1421,9 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
     let mut notes = model.notes.clone();
     if dropped > 0 {
         notes.push(format!("{dropped} point(s) with missing values were left out"));
+    }
+    if sigma_in.is_none() {
+        notes.extend(counts_note(&y));
     }
     let Start { p0, lo, hi, fixed } = starting_values(&model, &spec.params, &x, &y, &mut notes)?;
     let free: Vec<usize> = (0..np).filter(|j| !fixed[*j]).collect();
@@ -1234,10 +1485,11 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
         warnings.push(format!("not converged: {}", out.message));
     }
     let mut params = Map::new();
+    let (xs, ys) = (span(&x), span(&y));
     for j in 0..np {
         let k = free.iter().position(|f| *f == j);
         let stderr = k.and_then(|k| cov.as_ref().map(|c| c[k * nf + k])).filter(|v| *v >= 0.0 && v.is_finite()).map(f64::sqrt);
-        let rep = param_report(&model.names[j], p[j], (lo[j], hi[j]), fixed[j], stderr, tcrit, &mut warnings);
+        let rep = param_report(&model.names[j], p[j], (lo[j], hi[j]), fixed[j], stderr, tcrit, yard(&model, j, xs, ys), &mut warnings);
         params.insert(model.names[j].clone(), rep);
     }
     if cov.is_none() {
@@ -1330,7 +1582,11 @@ pub fn models_help() -> Value {
 /// Parameter names of a model string, for `nungeum models <model>`.
 pub fn model_params(model: &str, expr: Option<&str>) -> Result<Value> {
     let m = Model::parse(model, expr, &Map::new())?;
-    Ok(json!({"model": m.label, "formula": m.formula, "params": m.names}))
+    let mut out = json!({"model": m.label, "formula": m.formula, "params": m.names});
+    if let (_, Some(note)) = FitSpec::default().tidy(&m, &[])? {
+        out["note"] = json!(note);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1351,6 +1607,76 @@ mod tests {
 
     fn spec(model: &str) -> FitSpec {
         FitSpec { model: model.into(), ..Default::default() }
+    }
+
+    /// Counts of two lifetimes, 6 and 45, on a background of 8.
+    fn two_lifetimes() -> (Vec<f64>, Vec<f64>) {
+        let mut g = Rng(11);
+        let x: Vec<f64> = (0..400).map(|i| i as f64 * 0.5).collect();
+        let y = x.iter().map(|t| 3000.0 * (-t / 6.0).exp() + 1200.0 * (-t / 45.0).exp() + 8.0).map(|m| (m + m.sqrt() * g.normal()).round().max(0.0)).collect();
+        (x, y)
+    }
+
+    #[test]
+    fn a_sum_has_one_background() {
+        let (x, y) = two_lifetimes();
+        let count = |m: &str, params: Value| {
+            let s = FitSpec { weights: Some(Weights::Poisson), params: params.as_object().unwrap().clone(), ..spec(m) };
+            (fit(&x, &y, None, &s).unwrap(), s)
+        };
+        let (one, _) = count("biexp_decay", json!({}));
+        for (model, free, names) in [
+            ("2 exp_decay + constant", "constant1_c", ["exp_decay1_y0", "exp_decay2_y0"].as_slice()),
+            ("exp_decay + exp_decay", "exp_decay1_y0", &["exp_decay2_y0"]),
+        ] {
+            let (r, s) = count(model, json!({}));
+            assert!(r.report.warnings.is_empty() && r.report.notes.iter().any(|n| n.contains(names[0]) && n.contains("held at 0")), "{:?} {:?}", r.report.warnings, r.report.notes);
+            assert!(names.iter().all(|n| r.report.params[*n]["value"] == 0.0 && r.report.params[*n]["fixed"] == true));
+            for (a, b) in [(free, "y0"), ("exp_decay1_tau", "tau1"), ("exp_decay2_tau", "tau2")] {
+                let ((a, ea), (b, eb)) = (val(&r, a), val(&one, b));
+                assert!((a - b).abs() < 1e-2 * eb && (ea / eb - 1.0).abs() < 1e-2, "{a} {ea} {b} {eb}");
+            }
+            for k in ["tau_avg_amplitude", "tau_avg_intensity"] {
+                let (a, b) = (&r.report.derived[k], &one.report.derived[k]);
+                assert!((a["value"].as_f64().unwrap() / b["value"].as_f64().unwrap() - 1.0).abs() < 1e-4 && (a["stderr"].as_f64().unwrap() / b["stderr"].as_f64().unwrap() - 1.0).abs() < 1e-2);
+            }
+            // Drawing the fit again does not set the held ones free.
+            assert_eq!(s.starting_at(&r.model, &r.values).params[names[0]]["fixed"], true);
+        }
+        // A constant the caller names stays; those held by the caller are not counted.
+        let (r, _) = count("2 exp_decay + constant", json!({"exp_decay2_y0": 5}));
+        assert!(r.report.params["constant1_c"]["fixed"] == true && r.report.params["exp_decay2_y0"].get("fixed").is_none());
+        let (r, _) = count("2 exp_decay", json!({"exp_decay1_y0": {"init": 8, "fixed": true}}));
+        assert!(r.report.params["exp_decay2_y0"].get("fixed").is_none());
+    }
+
+    #[test]
+    fn steps_and_backgrounds() {
+        let held = |m: &str, p: Value| {
+            let s = FitSpec { params: p.as_object().unwrap().clone(), ..spec(m) };
+            let model = Model::parse(m, None, &s.params).unwrap();
+            model.spare_constants(&s.params, &[]).iter().map(|j| model.names[*j].clone()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(held("logistic + constant", json!({})), "constant1_c");
+        assert_eq!(held("logistic + linear", json!({"logistic1_top": {"init": 1, "fixed": true}})), "");
+        assert_eq!(held("2 logistic", json!({})), "logistic2_bottom");
+        assert_eq!(held("sine + linear", json!({})), "sine1_y0");
+        assert_eq!(held("2 gaussian + linear", json!({})), "");
+        assert_eq!(held("exp_decay", json!({})), "");
+    }
+
+    #[test]
+    fn names_in_a_sum() {
+        let m = Model::parse("gaussian + constant", None, &Map::new()).unwrap();
+        assert_eq!(m.place("center", "shared").unwrap(), 1);
+        assert_eq!(m.formula, "gaussian1_height*exp(-4 ln2 ((x-gaussian1_center)/gaussian1_fwhm)^2)  +  constant1_c");
+        let e = Model::parse("2 gaussian", None, json!({"center": 1}).as_object().unwrap()).unwrap_err();
+        assert!(e.hint.unwrap().contains("gaussian1_center, gaussian2_center"));
+        assert!(m.full_names(json!({"center": 1, "gaussian1_center": 2}).as_object().unwrap()).is_err());
+        let x: Vec<f64> = (0..200).map(|i| i as f64 * 0.05).collect();
+        let y: Vec<f64> = x.iter().map(|x| 3.0 * (-LN2X4 * ((x - 5.0) / 1.2).powi(2)).exp() + 1.0).collect();
+        let r = fit(&x, &y, None, &FitSpec { params: json!({"center": {"init": 4.8, "fixed": true}}).as_object().unwrap().clone(), ..spec("gaussian + constant") }).unwrap();
+        assert_eq!((val(&r, "gaussian1_center").0, r.report.params["gaussian1_center"]["fixed"] == true), (4.8, true));
     }
 
     fn val(r: &FitResult, name: &str) -> (f64, f64) {
@@ -1490,8 +1816,11 @@ mod tests {
     fn redundant_parameters_are_flagged() {
         let x: Vec<f64> = (0..50).map(|i| i as f64).collect();
         let y: Vec<f64> = x.iter().map(|x| 3.0 + 0.5 * x + 0.01 * (x * 1.3).sin()).collect();
-        let r = fit(&x, &y, None, &spec("constant + linear")).unwrap();
-        assert!(r.report.warnings.iter().any(|w| w.contains("not independently determined") || w.contains("almost perfectly correlated")), "{:?}", r.report.warnings);
+        for s in [FitSpec { expr: Some("a + b + c*x".into()), ..spec("expr") }, spec("linear + poly2")] {
+            let r = fit(&x, &y, None, &s).unwrap();
+            assert!(r.report.warnings.iter().any(|w| w.contains("not independently determined") || w.contains("almost perfectly correlated")), "{:?}", r.report.warnings);
+        }
+        assert!(fit(&x, &y, None, &spec("constant + linear")).unwrap().report.params["linear1_intercept"]["fixed"] == true);
     }
 
     #[test]

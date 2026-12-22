@@ -50,7 +50,7 @@ pub fn handle(m: &Value) -> Option<Value> {
         "tools/list" => {
             let tools: Vec<Value> = api::TOOLS
                 .iter()
-                .map(|t| json!({"name": t.name, "description": t.about, "inputSchema": api::compact_schema((t.schema)()), "annotations": {"readOnlyHint": t.read_only, "openWorldHint": false}}))
+                .map(|t| json!({"name": t.name, "description": t.about, "inputSchema": api::compact_schema(t.name, (t.schema)()), "annotations": {"readOnlyHint": t.read_only, "openWorldHint": false}}))
                 .collect();
             json!({"tools": tools})
         }

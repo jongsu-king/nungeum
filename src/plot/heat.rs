@@ -16,7 +16,7 @@ use super::ticks::{self, TickOpts};
 use crate::error::{NgError, Result};
 use crate::num;
 use crate::ops;
-use crate::table::{ColData, Table, sig};
+use crate::table::{ColData, Table, positions, sig};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -128,19 +128,6 @@ fn coordinate(d: &ColData) -> Coord {
             Coord { at, values: u, cats: None }
         }
     }
-}
-
-/// Positions written in column names: `100`, `200` or `100 K`, `200 K`.
-fn positions(names: &[String]) -> Option<Vec<f64>> {
-    let parts: Vec<(f64, &str)> = names
-        .iter()
-        .map(|n| {
-            let n = n.trim();
-            let end = (1..=n.len()).rev().filter(|i| n.is_char_boundary(*i)).find(|i| n[..*i].parse::<f64>().is_ok_and(|v| v.is_finite()))?;
-            Some((n[..end].parse().ok()?, n[end..].trim()))
-        })
-        .collect::<Option<_>>()?;
-    parts.windows(2).all(|w| w[0].1 == w[1].1).then(|| parts.iter().map(|p| p.0).collect())
 }
 
 /// Fields that mean nothing for a heat map; ignoring them silently would mislead.
@@ -713,15 +700,6 @@ mod tests {
         assert_eq!(borders(&[3.0], false), [2.5, 3.5]);
         let e = borders(&[1.0, 100.0], true);
         assert!((e[1] - 10.0).abs() < 1e-9 && (e[0] - 0.1).abs() < 1e-9);
-    }
-
-    #[test]
-    fn positions_from_names() {
-        let v = |s: &[&str]| positions(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(v(&["100", "200.5"]), Some(vec![100.0, 200.5]));
-        assert_eq!(v(&["100 K", "200 K"]), Some(vec![100.0, 200.0]));
-        assert_eq!(v(&["100 K", "200 V"]), None);
-        assert_eq!(v(&["Film A", "Film B"]), None);
     }
 
     #[test]

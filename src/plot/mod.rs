@@ -51,7 +51,7 @@ impl Ax {
     fn frac(&self, v: f64) -> f64 {
         let f = if self.log {
             if v <= 0.0 {
-                return f64::NAN;
+                return if self.spec.nonpositive == Some(NonPositive::Lowest) { 0.0 } else { f64::NAN };
             }
             (v.log10() - self.lo.log10()) / (self.hi.log10() - self.lo.log10())
         } else {
@@ -98,6 +98,7 @@ impl Ax {
         }
         let per = if horizontal { st.fs * 3.0 } else { st.fs * 2.2 };
         let mut max = ((len / per) as usize).clamp(2, 7);
+        let mut sparse = false;
         loop {
             let o = TickOpts {
                 step: self.spec.tick_step,
@@ -106,17 +107,18 @@ impl Ax {
                 minor: self.spec.minor,
                 minor_default: st.minor,
                 format: self.spec.format.as_deref(),
+                sparse,
             };
             self.ticks = if self.log { ticks::log(self.lo, self.hi, max, &o)? } else { ticks::linear(self.lo, self.hi, max, &o)? };
             self.runs = self.ticks.labels.iter().map(|l| text::parse_markup(l).0).collect();
-            if !horizontal || max <= 2 || o.step.is_some() || o.values.is_some() {
+            if !horizontal || sparse || o.step.is_some() || o.values.is_some() {
                 return Ok(());
             }
             let pos: Vec<(f64, f64)> = self.ticks.major.iter().zip(&self.runs).map(|(v, r)| (self.frac(*v) * len, text::width(r, st.fs))).collect();
             if pos.windows(2).all(|w| (w[1].0 - w[0].0).abs() > 0.5 * (w[0].1 + w[1].1) + 0.7 * st.fs) {
                 return Ok(());
             }
-            max -= 1;
+            if max > 2 { max -= 1 } else { sparse = true }
         }
     }
 }
@@ -492,6 +494,15 @@ const SPOTS: &[(&str, f64, f64)] = &[
     ("center", 0.5, 0.5),
 ];
 
+impl BoxAt {
+    fn inside<'a>(&'a self, pts: &'a [(f64, f64)]) -> impl Iterator<Item = &'a (f64, f64)> {
+        pts.iter().filter(|p| p.0 > self.x - 1.0 && p.0 < self.x + self.w + 1.0 && p.1 > self.y - 1.0 && p.1 < self.y + self.h + 1.0)
+    }
+    fn covers(&self, pts: &[(f64, f64)]) -> bool {
+        self.inside(pts).next().is_some()
+    }
+}
+
 fn place(r: &[f64; 4], w: f64, h: f64, inset: f64, want: Option<&str>, pts: &[(f64, f64)]) -> Result<BoxAt> {
     let mut best: Option<BoxAt> = None;
     let want = want.map(|s| s.to_lowercase().replace([' ', '_'], "-").replace("upper", "top").replace("lower", "bottom")).filter(|s| s != "best" && s != "auto");
@@ -508,9 +519,10 @@ fn place(r: &[f64; 4], w: f64, h: f64, inset: f64, want: Option<&str>, pts: &[(f
         }
         let x = r[0] + inset + fx * (r[2] - r[0] - 2.0 * inset - w);
         let y = r[1] + inset + fy * (r[3] - r[1] - 2.0 * inset - h);
-        let hits = pts.iter().filter(|p| p.0 > x - 1.0 && p.0 < x + w + 1.0 && p.1 > y - 1.0 && p.1 < y + h + 1.0).count();
-        if best.as_ref().is_none_or(|b| hits < b.hits) {
-            best = Some(BoxAt { name, x, y, w, h, hits });
+        let mut b = BoxAt { name, x, y, w, h, hits: 0 };
+        b.hits = b.inside(pts).count();
+        if best.as_ref().is_none_or(|q| b.hits < q.hits) {
+            best = Some(b);
         }
     }
     Ok(best.unwrap())
@@ -564,6 +576,28 @@ fn ink(p: &Panel) -> Vec<(f64, f64)> {
         }
     }
     out.retain(|q| q.0 >= r[0] && q.0 <= r[2] && q.1 >= r[1] && q.1 <= r[3]);
+    out
+}
+
+/// Points along the annotation lines, for keeping text off them.
+fn line_ink(p: &Panel, vertical: bool) -> Vec<(f64, f64)> {
+    let [x0, y0, x1, y1] = p.r;
+    let mut out = Vec::new();
+    for a in &p.spec.annotations {
+        let (s, e) = match a {
+            Annotation::Hline { y, .. } => ((x0, p.py(*y, false)), (x1, p.py(*y, false))),
+            Annotation::Vline { x, .. } if vertical => ((p.px(*x), y0), (p.px(*x), y1)),
+            Annotation::Line { x1, y1, x2, y2, coords, .. } | Annotation::Arrow { x1, y1, x2, y2, coords, .. } => (p.at(*x1, *y1, *coords), p.at(*x2, *y2, *coords)),
+            _ => continue,
+        };
+        let d = (e.0 - s.0).hypot(e.1 - s.1);
+        if !d.is_finite() {
+            continue;
+        }
+        let n = (d / 2.0).clamp(1.0, 2000.0) as usize;
+        out.extend((0..=n).map(|k| k as f64 / n as f64).map(|t| (s.0 + t * (e.0 - s.0), s.1 + t * (e.1 - s.1))));
+    }
+    out.retain(|q| q.0 >= x0 && q.0 <= x1 && q.1 >= y0 && q.1 <= y1);
     out
 }
 
@@ -701,6 +735,11 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
             diags.push(Diag::warn("unused_y2", "`y2` is set but no series uses it; add \"axis\": \"y2\" to a series").panel(pi));
         }
         let y2 = has_y2.then(|| make_axis(ps.y2.as_ref(), first(&|s| s.ylabel.clone(), Some(true))));
+        for (name, a) in [("x", Some(&x)), ("y", Some(&y)), ("y2", y2.as_ref())] {
+            if a.is_some_and(|a| a.spec.nonpositive.is_some()) {
+                return Err(NgError::new("spec", "`nonpositive` applies to the color scale `z` only").hint("a log axis has no place for values at or below zero; remove them with a `filter` step").at(format!("{at}{name}.nonpositive")));
+            }
+        }
         x.cats = cats;
         if ycats.is_some() {
             y.cats = ycats;
@@ -725,7 +764,7 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
                 diags.push(Diag::warn("no_axis_label", format!("the {name} axis has no label; set `{name}` to a title with its unit")).panel(pi));
             }
             if a.log && name != "z" {
-                let bad = rs.iter().filter(|s| name == "x" || s.y2 == (name == "y2")).flat_map(|s| if name == "x" { s.x.iter() } else { s.y.iter() }).filter(|v| **v <= 0.0).count();
+                let bad = rs.iter().filter(|s| name == "x" || s.y2 == (name == "y2")).flat_map(|s| if name == "x" { s.x.iter() } else { s.ylo.as_ref().unwrap_or(&s.y).iter() }).filter(|v| **v <= 0.0).count();
                 if bad > 0 {
                     diags.push(Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero cannot be shown on the log {name} axis and are left out")).panel(pi));
                 }
@@ -1070,8 +1109,17 @@ fn color_axis(spec: Option<&Short<AxisSpec>>, rs: &[RS], x: &AxisSpec, y: &AxisS
     if a.log {
         let bad = m.z.iter().filter(|z| **z <= 0.0).count();
         if bad > 0 {
-            diags.push(Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero have no color on the log z scale and are left blank")).panel(pi));
+            diags.push(
+                match a.spec.nonpositive {
+                    None => Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero have no color on the log z scale and are left blank; set `z.nonpositive` to \"lowest\" to give them the lowest color, or to \"blank\" if this is wanted")),
+                    Some(NonPositive::Blank) => Diag::info("log_nonpositive", format!("{bad} value(s) at or below zero are left blank on the log z scale")),
+                    Some(NonPositive::Lowest) => Diag::info("log_nonpositive", format!("{bad} value(s) at or below zero have the lowest color of the log z scale, that of {}; say so in the caption", sig(a.lo, 3))),
+                }
+                .panel(pi),
+            );
         }
+    } else if a.spec.nonpositive.is_some() {
+        return Err(NgError::new("spec", "`nonpositive` applies to a log color scale").hint("add \"scale\": \"log\", or remove it").at(format!("{at}z.nonpositive")));
     }
     Ok(Some(a))
 }
@@ -1088,6 +1136,8 @@ fn inset(st: &Style) -> f64 {
 /// How badly the automatic boxes collide with data, and the height that would clear them.
 fn inner_boxes(p: &Panel, st: &Style) -> Result<(usize, f64)> {
     let mut pts = ink(p);
+    // More room above does not clear a vertical line, so those do not count here.
+    pts.extend(line_ink(p, false));
     let (mut hits, mut height) = (0, 0.0f64);
     if let Some(d) = legend_dims(p, st).filter(|_| !is_outside(&p.legend)) {
         let b = place(&p.r, d.w, d.h, inset(st), p.legend.position.as_deref(), &pts).map_err(|e| e.at("legend.position"))?;
@@ -1234,7 +1284,8 @@ fn level_text(z: &Ax, levels: &[f64], v: f64) -> String {
 fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &Style, diags: &mut Vec<Diag>) -> Drawn {
     let mut out = Drawn::default();
     let (Some(z), Some(c)) = (&p.z, &m.contours) else { return out };
-    let on = |v: f64| if z.log { if v > 0.0 { v.log10() } else { f64::NAN } } else { v };
+    let floor = if z.spec.nonpositive == Some(NonPositive::Lowest) { z.lo.log10() } else { f64::NAN };
+    let on = |v: f64| if z.log { if v > 0.0 { v.log10() } else if v <= 0.0 { floor } else { f64::NAN } } else { v };
     let (mesh, bx, by) = m.mesh(&|x| p.px(x), &|y| p.py(y, false), &on, 0.8);
     if (bx > 1 || by > 1) && m.look != heat::Look::Cells {
         out.notes.push(format!("the grid is finer than the figure can show; blocks of {bx} × {by} points were averaged for drawing"));
@@ -1804,8 +1855,13 @@ fn draw_frame(sc: &mut Scene, p: &Panel, pi: usize, st: &Style) {
     }
 }
 
+/// A legend over a map gets a box unless the caller decides.
+fn has_frame(p: &Panel) -> bool {
+    p.legend.frame.unwrap_or(p.map().is_some() && !is_outside(&p.legend))
+}
+
 fn draw_legend(sc: &mut Scene, p: &Panel, pi: usize, d: &LegendDims, x: f64, y: f64) {
-    if p.legend.frame.unwrap_or(p.map().is_some() && !is_outside(&p.legend)) {
+    if has_frame(p) {
         let g = 0.35 * d.fs;
         let mut pd = PathData::new();
         pd.rect(x - g, y - g, x + d.w + g, y + d.h + g);
@@ -1878,7 +1934,9 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
     }
     let before = sc.items.len();
     ann(sc, diags, false, &pts)?;
-    // The legend also keeps clear of annotation text.
+    // The legend also keeps clear of annotation lines and text.
+    let data = pts.clone();
+    pts.extend(line_ink(p, true));
     for it in &sc.items[before..] {
         if let Item::Text(t) = it {
             let b = t.bbox();
@@ -1901,8 +1959,10 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
             let b = place(&p.r, d.w, d.h, inset(st), p.legend.position.as_deref(), &pts).map_err(|e| e.at("legend.position"))?;
             if d.w > x1 - x0 || d.h > y1 - y0 {
                 diags.push(Diag::warn("legend_too_big", "the legend is larger than the plot area; shorten labels or use \"legend\": \"outside-right\" on a wider figure").panel(pi));
-            } else if b.hits > 0 {
+            } else if b.covers(&data) {
                 diags.push(Diag::warn("legend_on_data", format!("the legend ({}) covers plotted data; raise the axis maximum, move it, or use \"outside-right\"", b.name)).panel(pi));
+            } else if b.hits > 0 && !has_frame(p) {
+                diags.push(Diag::warn("legend_on_annotation", format!("the legend ({}) lies over an annotation; move one of them, raise the axis maximum, or use \"outside-right\"", b.name)).panel(pi));
             }
             draw_legend(sc, p, pi, &d, b.x, b.y);
             block(&mut pts, &b);
@@ -1913,7 +1973,7 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
     if let Some((w, h)) = fit_box(p, st) {
         let b = place(&p.r, w, h, inset(st), None, &pts)?;
         if b.hits > 0 {
-            diags.push(Diag::warn("fit_text_on_data", "the fit results written in the plot cover data or the legend; turn off `annotate` or enlarge the figure").panel(pi));
+            diags.push(Diag::warn("fit_text_on_data", "the fit results written in the plot cover data, an annotation or the legend; turn off `annotate` or enlarge the figure").panel(pi));
         }
         for (k, r) in p.fit_text.iter().enumerate() {
             sc.items.push(Item::Text(TextItem { x: b.x, y: b.y + (k as f64 * 1.25 + 0.85) * st.fs, runs: r.clone(), size: st.fs, anchor: Anchor::Start, rotate: 0.0, color: Rgba::BLACK, role: Role::Annotation, panel: Some(pi), what: "fit results".into() }));
@@ -1952,7 +2012,8 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
         }
         o.insert("points".into(), json!(s.x.len()));
         o.insert("color".into(), json!(s.color.hex()));
-        for (k, v) in [("x_extent", &s.x), ("y_extent", &s.y)] {
+        let edges = s.ylo.iter().zip(&s.yhi).filter(|_| s.kind == SeriesKind::Band).map(|(a, b)| [&a[..], &b[..]].concat()).next();
+        for (k, v) in [("x_extent", &s.x), ("y_extent", edges.as_ref().unwrap_or(&s.y))] {
             if let (Some((a, b)), false) = (num::min_max(v), k == "x_extent" && s.cats.is_some()) {
                 o.insert(k.into(), json!([sig(a, 6), sig(b, 6)]));
             }

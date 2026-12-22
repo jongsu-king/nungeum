@@ -47,6 +47,8 @@ enum Cmd {
     Peaks { request: String },
     /// Areas under a curve.
     Integrate { request: String },
+    /// Read numbers off a curve: y at an x, x where y reaches a value.
+    Values { request: String },
     /// Apply data steps and save or describe the result.
     Transform { request: String },
     /// List the fit models, or the parameters of one.
@@ -110,6 +112,7 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::Fit { request } => go("fit", &request),
         Cmd::Peaks { request } => go("peaks", &request),
         Cmd::Integrate { request } => go("integrate", &request),
+        Cmd::Values { request } => go("values", &request),
         Cmd::Transform { request } => go("transform", &request),
         Cmd::Models { model } => Ok(api::call("models", json!({"model": model}), None, false)?.json),
         Cmd::Schema { command } => api::TOOLS

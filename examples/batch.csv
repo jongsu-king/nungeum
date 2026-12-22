@@ -1,0 +1,19 @@
+Treatment,Cell,PCE (%),Voc (V)
+Reference,1,18.16,1.062
+Anneal A,1,18.93,1.086
+Anneal B,1,20.50,1.100
+Reference,2,19.24,1.053
+Anneal A,2,19.38,1.084
+Anneal B,2,21.05,1.102
+Reference,3,18.45,1.044
+Anneal A,3,19.22,1.074
+Anneal B,3,20.07,1.090
+Reference,4,17.12,1.050
+Anneal A,4,19.31,1.075
+Anneal B,4,20.63,1.091
+Reference,5,18.05,1.054
+Anneal A,5,19.78,1.071
+Anneal B,5,20.44,1.086
+Reference,6,17.80,1.034
+Anneal A,6,18.69,1.087
+Anneal B,6,19.72,1.108

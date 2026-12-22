@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- New command `values`: y at given x, every x where y reaches a value (0 on a J–V curve gives the open-circuit voltage), and the highest and lowest point.
+- New step `group`: mean, standard deviation, standard error and number of rows for each value of a column.
+- `"weights": "poisson"` fits raw counts by maximum likelihood; a fit of counts without weights says so in `notes`.
+- `figure` in a fit request sets the axes (labels, log scale, limits), title, legend, size and style of its picture. Problems of that picture are reported in `diagnostics`.
+- `z.nonpositive` decides what a log color scale does with values at or below zero.
+- `interpolate` accepts x that runs from high to low.
+- A sum has one constant background: in `2 exp_decay + constant` the spare `y0` are held at 0, where the fit used to end without standard errors. Several `exp_decay` report their mean lifetimes.
+- In a sum, `center` is enough when only one component has a center, and the formula shows the names used in the report.
+- `inspect` describes a wide table with one column per position in a few lines instead of column by column.
+- The legend keeps clear of annotation lines; `legend_on_annotation` reports when it cannot.
+- Fixed: short axes, such as those of residuals, could show a single number.
+- Fixed: a parameter that is well known to be near zero (a position, an offset, a mixing ratio) was called undetermined.
+- Fixed: `y_extent` of a `band` was that of its middle line.
+- Fixed: a fitted curve over data that include x = 0 was drawn with corners on a log x axis.
+- `transform` shows results of up to 20 rows whole. The tool descriptions for MCP clients are shorter.
+
 ## 0.4.1 - 2026-12-22
 
 - Fixed: a column made by a step (`"as"`) could not be named as `x`, `y` or `z` of a series, nor as `x` of a fit.

@@ -1173,10 +1173,36 @@ pub fn sig(v: f64, n: i32) -> f64 {
 
 /// A compact description of a table: enough for an agent to choose columns
 /// and ranges without reading the file itself.
+/// Positions written in column names: `100`, `200` or `100 K`, `200 K`.
+pub fn positions(names: &[String]) -> Option<Vec<f64>> {
+    let parts: Vec<(f64, &str)> = names
+        .iter()
+        .map(|n| {
+            let n = n.trim();
+            let end = (1..=n.len()).rev().filter(|i| n.is_char_boundary(*i)).find(|i| n[..*i].parse::<f64>().is_ok_and(|v| v.is_finite()))?;
+            Some((n[..end].parse().ok()?, n[end..].trim()))
+        })
+        .collect::<Option<_>>()?;
+    parts.windows(2).all(|w| w[0].1 == w[1].1).then(|| parts.iter().map(|p| p.0).collect())
+}
+
+/// Numeric columns from here to the end that make a map: one column per
+/// position, with the position as its name. Listing them all says little.
+fn map_columns(t: &Table) -> Option<(usize, Vec<f64>)> {
+    let from = (0..t.columns.len().min(3)).find(|i| positions(&[t.columns[*i].name.clone()]).is_some())?;
+    let cols = &t.columns[from..];
+    if cols.len() < 12 || !cols.iter().all(|c| matches!(c.data, ColData::Num(_))) {
+        return None;
+    }
+    Some((from, positions(&cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>())?))
+}
+
 pub fn summarize(t: &Table, preview_rows: usize) -> Value {
     let mut cols = Vec::new();
     let mut suggested_x: Option<String> = None;
-    for c in &t.columns {
+    let map = map_columns(t);
+    let listed = map.as_ref().map_or(t.columns.len(), |m| m.0);
+    for c in &t.columns[..listed] {
         match &c.data {
             ColData::Num(v) => {
                 let finite: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
@@ -1237,7 +1263,7 @@ pub fn summarize(t: &Table, preview_rows: usize) -> Value {
     let n = t.n_rows();
     let row = |r: usize| -> Value {
         Value::Array(
-            t.columns
+            t.columns[..if map.is_some() { listed + 4 } else { listed }]
                 .iter()
                 .map(|c| match &c.data {
                     ColData::Num(v) => json!(sig(v[r], 6)),
@@ -1254,6 +1280,26 @@ pub fn summarize(t: &Table, preview_rows: usize) -> Value {
     }
     out.insert("rows".into(), json!(n));
     out.insert("columns".into(), Value::Array(cols));
+    if let Some((from, at)) = &map {
+        let z: Vec<f64> = t.columns[*from..].iter().filter_map(|c| if let ColData::Num(v) = &c.data { Some(v) } else { None }).flatten().copied().collect();
+        let finite: Vec<f64> = z.iter().copied().filter(|v| v.is_finite()).collect();
+        let mut o = serde_json::Map::new();
+        o.insert("columns".into(), json!(at.len()));
+        o.insert("first_name".into(), json!(t.columns[*from].name));
+        o.insert("last_name".into(), json!(t.columns[t.columns.len() - 1].name));
+        if let Some(step) = uniform_step(at) {
+            o.insert("step".into(), json!(sig(step, 6)));
+        }
+        if z.len() > finite.len() {
+            o.insert("missing".into(), json!(z.len() - finite.len()));
+        }
+        if let Some((lo, hi)) = num::min_max(&finite) {
+            o.insert("min".into(), json!(sig(lo, 6)));
+            o.insert("max".into(), json!(sig(hi, 6)));
+        }
+        o.insert("about".into(), json!("one numeric column per position, as for a heat map; the preview shows the first 4 of them"));
+        out.insert("map".into(), Value::Object(o));
+    }
     if let Some(x) = suggested_x {
         out.insert("suggested_x".into(), json!(x));
     }
@@ -1314,6 +1360,27 @@ fn uniform_step(v: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_from_names() {
+        let v = |s: &[&str]| positions(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&["100", "200.5"]), Some(vec![100.0, 200.5]));
+        assert_eq!(v(&["100 K", "200 K"]), Some(vec![100.0, 200.0]));
+        assert_eq!(v(&["100 K", "200 V"]), None);
+        assert_eq!(v(&["Film A", "Film B"]), None);
+    }
+
+    #[test]
+    fn a_map_is_described_in_short() {
+        let head = |n: usize| format!("Time,{}\n", (0..n).map(|k| (700 + 4 * k).to_string()).collect::<Vec<_>>().join(","));
+        let row = |t: usize, n: usize| format!("{t},{}\n", (0..n).map(|k| (k + t).to_string()).collect::<Vec<_>>().join(","));
+        let v = summarize(&read(&(head(41) + &row(1, 41) + &row(2, 41))), 5);
+        assert_eq!((v["columns"].as_array().unwrap().len(), &v["map"]["columns"], &v["map"]["last_name"]), (1, &json!(41), &json!("860")));
+        assert_eq!((v["map"]["step"].as_f64(), v["map"]["min"].as_f64(), v["map"]["max"].as_f64()), (Some(4.0), Some(1.0), Some(42.0)));
+        assert_eq!(v["preview"]["head"][0], json!([1.0, 1.0, 2.0, 3.0, 4.0]));
+        let v = summarize(&read(&(head(5) + &row(1, 5) + &row(2, 5))), 5);
+        assert_eq!((v["columns"].as_array().unwrap().len(), v.get("map")), (6, None));
+    }
 
     fn read(s: &str) -> Table {
         parse_text(s, &ReadOptions::default()).unwrap()

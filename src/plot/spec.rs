@@ -188,6 +188,18 @@ pub struct AxisSpec {
     pub invert: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<bool>,
+    /// Color scale `z` with `"scale": "log"` only: what to do with values at or below zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonpositive: Option<NonPositive>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NonPositive {
+    /// Leave them without color.
+    Blank,
+    /// Give them the lowest color.
+    Lowest,
 }
 
 impl Shorthand for AxisSpec {
@@ -283,6 +295,9 @@ pub struct FitOverlay {
     pub range: Option<[f64; 2]>,
     #[serde(default)]
     pub absolute_sigma: bool,
+    /// `"poisson"` for raw counts: each point is weighted by its expected count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<crate::fit::Weights>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iter: Option<usize>,
     /// Draw the curve over this x interval instead of the fitted one.

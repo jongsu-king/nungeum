@@ -3,13 +3,14 @@
 //! around `call`.
 
 use crate::error::{NgError, Result, choices_hint, io_err};
-use crate::fit::{self, FitSpec};
-use crate::ops::{self, Ctx, PeakOptions, Step};
-use crate::plot::{self, render, spec::FigureSpec};
+use crate::fit::{self, FitSpec, Weights};
+use crate::ops::{self, By, Ctx, PeakOptions, Step};
+use crate::plot::spec::{AxisSpec, FigureSpec, LegendSpec, Scale, Short, StyleSpec, Unit};
+use crate::plot::{self, render};
 use crate::table::{self, DataSpec, Table, resolve_path, sig};
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -53,8 +54,14 @@ pub const TOOLS: &[Tool] = &[
         read_only: true,
     },
     Tool {
+        name: "values",
+        about: "Read numbers off a curve by linear interpolation: y at given x (`at`), every x where y reaches a value (`level`; 0 on a J–V curve gives Voc), and the highest and lowest point.",
+        schema: schema_of::<ValuesReq>,
+        read_only: true,
+    },
+    Tool {
         name: "transform",
-        about: "Apply data steps (crop, baseline, smooth, normalize, derivative, compute, …) and describe or save the result as CSV.",
+        about: "Apply data steps (crop, baseline, smooth, normalize, derivative, compute, mean and standard deviation by group, …) and describe or save the result as CSV.",
         schema: schema_of::<TransformReq>,
         read_only: false,
     },
@@ -134,12 +141,18 @@ struct FitReq {
     /// The uncertainties are absolute: do not rescale errors by the reduced chi-square.
     #[serde(default)]
     absolute_sigma: bool,
+    /// `"poisson"` for raw counts, instead of `yerr`: each point is weighted by its expected count.
+    #[serde(default)]
+    weights: Option<Weights>,
     #[serde(default)]
     max_iter: Option<usize>,
     /// Figure of data, fit and residuals: a path or list of paths (.png, .svg, .pdf).
     #[serde(default)]
     #[schemars(with = "Option<OutputSchema>")]
     output: Option<Value>,
+    /// Look of that figure.
+    #[serde(default)]
+    figure: FitFigure,
     /// Evaluate the fitted curve at these x values.
     #[serde(default)]
     predict: Vec<f64>,
@@ -150,6 +163,34 @@ struct FitReq {
     /// Parameters with one value for all `datasets`, e.g. `["tau"]`.
     #[serde(default)]
     shared: Vec<String>,
+}
+
+/// Look of the figure of a fit. Everything has a default.
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FitFigure {
+    /// x axis: a label, or an object as in `plot` (`label`, `min`, `max`, `scale`: "log", …).
+    #[serde(default)]
+    x: Option<Short<AxisSpec>>,
+    /// y axis of the data.
+    #[serde(default)]
+    y: Option<Short<AxisSpec>>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    legend: Option<Short<LegendSpec>>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default)]
+    unit: Option<Unit>,
+    #[serde(default)]
+    dpi: Option<f64>,
+    #[serde(default)]
+    style: Option<StyleSpec>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -218,6 +259,48 @@ struct IntegrateReq {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ValuesReq {
+    #[schemars(with = "DataSchema")]
+    data: Value,
+    #[serde(default)]
+    x: Option<String>,
+    /// y column, or a list of them.
+    #[serde(default)]
+    y: Option<By>,
+    #[serde(default)]
+    steps: Vec<Step>,
+    /// Give y at these x values.
+    #[serde(default)]
+    at: Numbers,
+    /// Give every x at which y has these values.
+    #[serde(default)]
+    level: Numbers,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, expecting = "a number or a list of numbers")]
+enum Numbers {
+    One(f64),
+    Many(Vec<f64>),
+}
+
+impl Default for Numbers {
+    fn default() -> Self {
+        Numbers::Many(Vec::new())
+    }
+}
+
+impl Numbers {
+    fn list(&self) -> &[f64] {
+        match self {
+            Numbers::One(v) => std::slice::from_ref(v),
+            Numbers::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ModelsReq {
     /// Show the parameter names of this model string only.
     #[serde(default)]
@@ -242,8 +325,24 @@ fn schema_of<T: JsonSchema>() -> Value {
 }
 
 /// The schema shortened for a model's context: no null alternatives, number
-/// formats or empty defaults, and data steps left to the guide.
-pub fn compact_schema(v: Value) -> Value {
+/// formats or empty defaults, and data steps left to the guide. Only `inspect`
+/// spells out the options for reading a file.
+pub fn compact_schema(tool: &str, mut v: Value) -> Value {
+    // Long definitions of things that a sentence describes as well.
+    let short = [
+        ("DataSpec", "{\"file\": …} with the read options listed in `inspect`, or {\"columns\": {\"x\": […], \"y\": […]}}."),
+        ("FitFigure", "`x`, `y`: a label or an axis object as in `plot`, e.g. {\"label\": \"Counts\", \"scale\": \"log\"}; `title`, `legend`, `preset`, `width`, `height`, `unit`, `dpi`, `style`."),
+        ("Annotation", "By `type`: text {x, y, text, anchor: \"bottom-left\"|\"center\"|\"top-right\"|…, font_size, rotate}; arrow {x1, y1, x2, y2, text}, head at x2, y2; hline {y, label}; vline {x, label}; hspan {y1, y2, opacity}; vspan {x1, x2, opacity}; line {x1, y1, x2, y2}; rect {x1, y1, x2, y2, fill, opacity}. All take `color`; lines take `dash` and `line_width`; text, arrow, line and rect take `coords`: \"axes\" for fractions of the plot area."),
+        ("StyleSpec", "`font`, `font_size`, `line_width`, `marker_size`, `axis_width`, `tick_length` (points), `tick_direction`: \"in\"|\"out\", `frame`: \"box\"|\"open\", `mirror_ticks`, `minor_ticks`, `grid`, `background`, `palette`: okabe-ito, tol-bright, tol-muted, classic, grayscale, viridis, … or a list of colors."),
+    ];
+    for (name, text) in short {
+        if let Some(d) = v.pointer_mut(&format!("/$defs/{name}")).filter(|_| tool != "inspect") {
+            *d = json!({"type": "object", "description": text});
+            if name == "Annotation" {
+                d["required"] = json!(["type"]);
+            }
+        }
+    }
     fn walk(v: Value) -> Value {
         match v {
             Value::Object(o) => {
@@ -339,7 +438,8 @@ pub fn call(tool: &str, req: Value, base: Option<&Path>, image: bool) -> Result<
             notes.extend(std::mem::take(&mut t.notes));
             t.notes = notes;
             let source = t.source.clone();
-            let mut out = table::summarize(&t, r.preview.unwrap_or(5));
+            // A short result, such as one row per group, is shown whole.
+            let mut out = table::summarize(&t, r.preview.unwrap_or(if t.n_rows() <= 20 { 20 } else { 5 }));
             if let Some(o) = &r.output {
                 let path = out_path(o, base);
                 protect_source(&path, source.as_deref())?;
@@ -378,6 +478,7 @@ pub fn call(tool: &str, req: Value, base: Option<&Path>, image: bool) -> Result<
                 .collect();
             plain(json!({"x": d.xname, "y": d.yname, "areas": areas, "method": "trapezoid", "notes": notes}))
         }
+        "values" => plain(run_values(parse(req)?, base)?),
         "fit" => run_fit(parse(req)?, base, image),
         "plot" => run_plot(parse(req)?, base, image),
         "models" => {
@@ -497,7 +598,7 @@ fn run_global(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
         sets.push(fit::Set { label, x: d.x.clone(), y: d.y.clone(), sigma: d.e.clone(), params: q.params.clone(), range: q.range });
         read.push(d);
     }
-    let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, max_iter: r.max_iter };
+    let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, weights: r.weights, max_iter: r.max_iter };
     let res = fit::fit_global(&sets, &r.shared, &spec)?;
     let mut out = res.report.clone();
     let curve = |d: usize, x: f64| res.model.eval(x, &res.values[d]);
@@ -522,39 +623,34 @@ fn run_global(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
     if r.output.is_some() || image {
         let (mut top, mut low) = (Vec::new(), Vec::new());
         let many = sets.len() > 8;
+        let xlog = r.figure.x.as_ref().is_some_and(|x| x.0.scale == Some(Scale::Log));
         for (i, d) in read.iter().enumerate() {
             let q = &out["datasets"][i]["x_range"];
             let (lo, hi) = (q[0].as_f64().unwrap(), q[1].as_f64().unwrap());
             let color = if many { json!(plot::color::sample_map(&plot::color::colormap(None)?.0, 0.9 * i as f64 / (sets.len() - 1) as f64).hex()) } else { json!(format!("C{i}")) };
-            let ms = if d.x.len() > 300 { 1.8 } else { 3.0 };
+            let ms = r.figure.marker(if d.x.len() > 300 { 1.8 } else { 3.0 });
             let mut data = json!({"type": "scatter", "x": d.x, "y": d.y, "label": plot::text::escape_markup(&sets[i].label), "marker": "circle", "marker_size": ms, "marker_fill": "none", "color": color});
             if let Some(e) = &d.e {
                 data["yerr"] = json!(e);
             }
             top.push(data);
-            let gx: Vec<f64> = (0..=600).map(|k| lo + (hi - lo) * k as f64 / 600.0).collect();
+            let from = if xlog { plot::resolve::log_start(lo, hi, &d.x) } else { lo };
+            let gx: Vec<f64> = (0..=600).map(|k| k as f64 / 600.0).map(|t| if xlog && from > 0.0 { from * (hi / from).powf(t) } else { lo + (hi - lo) * t }).collect();
             let gy: Vec<f64> = gx.iter().map(|x| curve(i, *x)).collect();
             top.push(json!({"type": "line", "x": gx, "y": gy, "color": color, "dash": "solid"}));
             let inside: Vec<usize> = (0..d.x.len()).filter(|k| d.x[*k] >= lo && d.x[*k] <= hi && d.y[*k].is_finite()).collect();
             let rx: Vec<f64> = inside.iter().map(|k| d.x[*k]).collect();
-            let ry: Vec<f64> = inside.iter().map(|k| d.y[*k] - curve(i, d.x[*k])).collect();
+            let ry = residuals(spec.weights, &inside.iter().map(|k| (d.y[*k], curve(i, d.x[*k]))).collect::<Vec<_>>());
             low.push(json!({"type": "scatter", "x": rx, "y": ry, "marker": "circle", "marker_size": ms * 0.8, "color": color, "label": format!("{i}")}));
         }
         let span = (r.range.is_some() || sets.iter().any(|s| s.range.is_some())).then(|| {
             let ends = |k: usize| out["datasets"].as_array().unwrap().iter().map(move |d| d["x_range"][k].as_f64().unwrap());
             [ends(0).fold(f64::INFINITY, f64::min), ends(1).fold(f64::NEG_INFINITY, f64::max)]
         });
-        let (xl, yl) = (fit_axis(&read[0].xlabel, span), if read.iter().all(|d| d.ylabel == read[0].ylabel) { &read[0].ylabel } else { "y" });
-        let fig = json!({
-            "width": 85, "height": 85,
-            "layout": {"cols": 1, "rows": 4, "share_x": true},
-            "panels": [
-                {"row": 0, "rowspan": 3, "x": xl, "y": yl, "series": top},
-                {"row": 3, "x": xl, "y": "Residual", "series": low, "legend": false,
-                 "annotations": [{"type": "hline", "y": 0, "color": "#555555", "dash": "solid"}]}
-            ]
-        });
-        let f = plot::build(&parse(fig)?, base)?;
+        let yl = if read.iter().all(|d| d.ylabel == read[0].ylabel) { &read[0].ylabel } else { "y" };
+        let fig = r.figure.layout(&read[0].xlabel, span, yl, top, low, spec.weights, "#555555");
+        let f = parse(fig).and_then(|s| plot::build(&s, base)).map_err(in_figure)?;
+        figure_notes(&mut out, &f);
         if let Some(o) = &r.output {
             for d in &read {
                 for p in output_list(o)? {
@@ -581,7 +677,7 @@ fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
         return Err(NgError::new("spec", "missing field `data`"));
     }
     let d = xy(&r.data, r.x, r.y, r.yerr, &r.steps, base)?;
-    let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, max_iter: r.max_iter };
+    let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, weights: r.weights, max_iter: r.max_iter };
     let res = fit::fit(&d.x, &d.y, d.e.as_deref(), &spec)?;
     let mut out = serde_json::to_value(&res.report).unwrap();
     out["x"] = json!(d.xname);
@@ -603,37 +699,19 @@ fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
         let [lo, hi] = res.report.x_range;
         let inside: Vec<usize> = (0..d.x.len()).filter(|i| d.x[*i] >= lo && d.x[*i] <= hi && d.y[*i].is_finite()).collect();
         let rx: Vec<f64> = inside.iter().map(|i| d.x[*i]).collect();
-        let ry: Vec<f64> = inside.iter().map(|i| d.y[*i] - res.eval(d.x[*i])).collect();
-        let fitted: FitSpec = {
-            // Redraw with the parameters already found rather than searching again.
-            let mut s = spec.clone();
-            s.params = res.model.names.iter().zip(&res.values).map(|(n, v)| (n.clone(), json!({"init": v}))).collect();
-            for (k, v) in &spec.params {
-                if let (Some(o), Some(t)) = (v.as_object(), s.params.get_mut(k)) {
-                    for (kk, vv) in o.iter().filter(|(k, _)| !matches!(k.as_str(), "init" | "value" | "initial" | "guess")) {
-                        t[kk] = vv.clone();
-                    }
-                }
-            }
-            s
-        };
-        let ms = if d.x.len() > 300 { 1.8 } else { 3.2 };
+        let ry = residuals(spec.weights, &inside.iter().map(|i| (d.y[*i], res.eval(d.x[*i]))).collect::<Vec<_>>());
+        // Redraw with the parameters already found rather than searching again.
+        let fitted = spec.starting_at(&res.model, &res.values);
+        let ms = r.figure.marker(if d.x.len() > 300 { 1.8 } else { 3.2 });
         let mut data = json!({"type": "scatter", "x": d.x, "y": d.y, "label": "Data", "marker_size": ms, "marker_fill": "none", "color": "#555555",
-            "fit": {"model": fitted.model, "expr": fitted.expr, "params": fitted.params, "range": fitted.range, "absolute_sigma": fitted.absolute_sigma, "show_components": true, "color": "#d55e00"}});
+            "fit": {"model": fitted.model, "expr": fitted.expr, "params": fitted.params, "range": fitted.range, "absolute_sigma": fitted.absolute_sigma, "weights": fitted.weights, "show_components": true, "color": "#d55e00"}});
         if let Some(e) = &d.e {
             data["yerr"] = json!(e);
         }
-        let xl = fit_axis(&d.xlabel, fitted.range.map(|_| [lo, hi]));
-        let fig = json!({
-            "width": 85, "height": 85,
-            "layout": {"cols": 1, "rows": 4, "share_x": true},
-            "panels": [
-                {"row": 0, "rowspan": 3, "x": xl, "y": d.ylabel, "series": [data]},
-                {"row": 3, "x": xl, "y": "Residual", "series": [{"type": "scatter", "x": rx, "y": ry, "marker_size": ms * 0.8, "color": "#555555"}],
-                 "annotations": [{"type": "hline", "y": 0, "color": "#d55e00", "dash": "solid"}]}
-            ]
-        });
-        let f = plot::build(&parse(fig)?, base)?;
+        let low = json!({"type": "scatter", "x": rx, "y": ry, "marker_size": ms * 0.8, "color": "#555555"});
+        let fig = r.figure.layout(&d.xlabel, fitted.range.map(|_| [lo, hi]), &d.ylabel, vec![data], vec![low], spec.weights, "#d55e00");
+        let f = parse(fig).and_then(|s| plot::build(&s, base)).map_err(in_figure)?;
+        figure_notes(&mut out, &f);
         if let Some(o) = &r.output {
             out["outputs"] = save(&f, o, base, d.source.as_deref())?;
         }
@@ -644,13 +722,146 @@ fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
     Ok(Reply { json: out, image: preview })
 }
 
-/// The x axis of a fit figure. When only a range was fitted, the figure shows
-/// that range and a little of the data on both sides.
-fn fit_axis(label: &str, range: Option<[f64; 2]>) -> Value {
-    match range {
-        Some([lo, hi]) if hi > lo => json!({"label": label, "min": lo - 0.15 * (hi - lo), "max": hi + 0.15 * (hi - lo)}),
-        _ => json!(label),
+impl FitFigure {
+    /// Marker diameter: that of the style, or `ms` in proportion to the font.
+    fn marker(&self, ms: f64) -> f64 {
+        let st = self.style.as_ref();
+        let slide = self.preset.as_deref().is_some_and(|p| matches!(p.to_lowercase().as_str(), "slide" | "presentation" | "talk"));
+        st.and_then(|s| s.marker_size).unwrap_or(ms / 7.0 * st.and_then(|s| s.font_size).unwrap_or(if slide { 16.0 } else { 7.0 }))
     }
+
+    /// Data and fit above, residuals below.
+    #[allow(clippy::too_many_arguments)]
+    fn layout(&self, xlabel: &str, range: Option<[f64; 2]>, ylabel: &str, top: Vec<Value>, low: Vec<Value>, weights: Option<Weights>, zero: &str) -> Value {
+        let axis = |a: &Option<Short<AxisSpec>>, label: &str| {
+            let mut a = a.as_ref().map(|a| a.0.clone()).unwrap_or_default();
+            a.label.get_or_insert_with(|| label.to_string());
+            a
+        };
+        let (mut x, y) = (axis(&self.x, xlabel), axis(&self.y, ylabel));
+        // When only a range was fitted, show it and a little of the data on both sides.
+        if let Some([lo, hi]) = range.filter(|r| r[1] > r[0]) {
+            let log = x.scale == Some(Scale::Log);
+            let ends = if !log {
+                Some((lo - 0.15 * (hi - lo), hi + 0.15 * (hi - lo)))
+            } else {
+                (lo > 0.0).then(|| (lo / (hi / lo).powf(0.15), hi * (hi / lo).powf(0.15)))
+            };
+            if let Some((a, b)) = ends {
+                let (min, max) = (x.min, x.max);
+                x.min = min.or(Some(a).filter(|a| max.is_none_or(|m| *a < m)));
+                x.max = max.or(Some(b).filter(|b| min.is_none_or(|m| *b > m)));
+            }
+        }
+        let mut fig = json!({
+            "layout": {"cols": 1, "rows": 4, "share_x": true},
+            "panels": [
+                {"row": 0, "rowspan": 3, "x": x, "y": y, "series": top, "legend": self.legend},
+                {"row": 3, "x": x, "y": if weights.is_some() { "Residual/\\sigma" } else { "Residual" }, "series": low, "legend": false,
+                 "annotations": [{"type": "hline", "y": 0, "color": zero, "dash": "solid"}]}
+            ],
+            "title": self.title, "preset": self.preset, "width": self.width, "height": self.height, "unit": self.unit, "dpi": self.dpi, "style": self.style
+        });
+        // The usual height counts rows of panels, which would make these four rows a tower.
+        if self.height.is_none() {
+            let mm = Unit::Mm.to_pt() / self.unit.unwrap_or_default().to_pt();
+            let w = match (self.width, self.preset.as_deref().unwrap_or("single").to_lowercase().as_str()) {
+                (Some(w), _) => Some(w),
+                (None, "single" | "default" | "column") => Some(85.0 * mm),
+                (None, "double" | "wide" | "full") => Some(178.0 * mm),
+                _ => None,
+            };
+            if let Some(w) = w {
+                fig["height"] = json!(if w <= 120.0 * mm { w } else { 0.62 * w });
+            }
+        }
+        fig
+    }
+}
+
+/// Differences between data and fit; those of counts in units of their uncertainty.
+fn residuals(weights: Option<Weights>, points: &[(f64, f64)]) -> Vec<f64> {
+    let sigma = weights.map(|w| w.sigma(&points.iter().map(|p| p.1).collect::<Vec<_>>()));
+    points.iter().enumerate().map(|(i, p)| (p.0 - p.1) / sigma.as_ref().map_or(1.0, |s| s[i])).collect()
+}
+
+/// Name the place of a mistake as the caller wrote it: inside `figure`.
+fn in_figure(mut e: NgError) -> NgError {
+    let at = e.at.take().map(|a| a.trim_start_matches("panels[0].").trim_start_matches("panels[1].").to_string());
+    match at {
+        Some(a) => e.at(format!("figure.{a}")),
+        None => e.at("figure"),
+    }
+}
+
+/// What is wrong with the figure of a fit; doubts about the fit itself are in `warnings`.
+fn figure_notes(out: &mut Value, f: &plot::Figure) {
+    let list: Vec<Value> = f.report["diagnostics"].as_array().into_iter().flatten().filter(|d| d["code"] != "fit_warning").cloned().collect();
+    if !list.is_empty() {
+        out["diagnostics"] = json!(list);
+    }
+}
+
+fn run_values(r: ValuesReq, base: Option<&Path>) -> Result<Value> {
+    let columns: Vec<Option<String>> = match &r.y {
+        Some(y) if !y.names().is_empty() => y.names().iter().cloned().map(Some).collect(),
+        _ => vec![None],
+    };
+    let mut curves = Vec::new();
+    let mut xname = String::new();
+    for y in columns {
+        let d = xy(&r.data, r.x.clone(), y, None, &r.steps, base)?;
+        let mut notes = d.notes;
+        // In the order measured: a sweep up and down passes each place twice.
+        let (x, y): (Vec<f64>, Vec<f64>) = d.x.iter().zip(&d.y).filter(|p| p.0.is_finite() && p.1.is_finite()).unzip();
+        let (Some((xlo, xhi)), Some((ylo, yhi))) = (crate::num::min_max(&x), crate::num::min_max(&y)) else {
+            return Err(NgError::new("data", format!("'{}' has no usable data points", d.yname)));
+        };
+        let turns = {
+            let up: Vec<bool> = x.windows(2).filter(|w| w[0] != w[1]).map(|w| w[1] > w[0]).collect();
+            up.windows(2).filter(|w| w[0] != w[1]).count()
+        };
+        if turns > 0 {
+            notes.push(format!("x changes direction {turns} time(s); values are listed in the order measured. If the rows are only out of order, add {{\"op\": \"sort\"}} to `steps`"));
+        }
+        let mut at = Vec::new();
+        for q in r.at.list() {
+            let found = ops::values_at(&x, &y, *q);
+            if found.is_empty() {
+                notes.push(format!("x = {q} lies outside the data ({} to {})", sig(xlo, 6), sig(xhi, 6)));
+                at.push(json!({"x": q, "y": null}));
+            }
+            if let Some((_, n)) = found.iter().find(|f| f.1 > 1) {
+                notes.push(format!("{n} neighbouring points have x = {q}; their mean is given"));
+            }
+            at.extend(found.iter().take(100).map(|f| json!({"x": q, "y": sig(f.0, 8)})));
+        }
+        let mut level = Vec::new();
+        for q in r.level.list() {
+            let found = ops::crossings(&x, &y, *q);
+            if found.is_empty() {
+                notes.push(format!("y never reaches {q}; it runs from {} to {}", sig(ylo, 6), sig(yhi, 6)));
+            } else if found.len() > 3 && found.len() > turns + 1 {
+                notes.push(format!("y passes {q} at {} places; if that is noise, add a `smooth` step", found.len()));
+            }
+            level.push(json!({"y": q, "x": found.iter().take(100).map(|v| sig(*v, 8)).collect::<Vec<_>>()}));
+        }
+        let by = |a: &usize, b: &usize| y[*a].total_cmp(&y[*b]);
+        // Of equal values, the first.
+        let point = |i: usize| json!({"x": sig(x[i], 8), "y": sig(y[i], 8)});
+        let mut o = json!({"y": d.yname, "points": x.len(), "highest": point((0..y.len()).rev().max_by(by).unwrap()), "lowest": point((0..y.len()).min_by(by).unwrap())});
+        for (k, v) in [("at", at), ("level", level)] {
+            if !v.is_empty() {
+                o[k] = json!(v);
+            }
+        }
+        if !notes.is_empty() {
+            o["notes"] = json!(notes);
+        }
+        curves.push(o);
+        xname = d.xname;
+    }
+    Ok(json!({"x": xname, "curves": curves, "method": "straight lines between neighbouring points"}))
 }
 
 fn run_plot(spec: FigureSpec, base: Option<&Path>, image: bool) -> Result<Reply> {

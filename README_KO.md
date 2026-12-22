@@ -10,7 +10,7 @@ AI 에이전트가 쓰는 과학 그래프·피팅 도구다. JSON으로 요청�
 
 *[examples/panels.json](examples/panels.json)으로 그렸다. 예제 데이터는 모두 합성한 것이다.*
 
-**차례:** [왜 만들었나](#왜-만들었나) · [설치](#설치) · [처음 써 보기](#처음-써-보기) · [MCP 서버](#mcp-서버) · [파일 읽기](#파일-읽기) · [그림](#그림) · [피팅](#피팅) · [피크와 넓이](#피크와-넓이) · [데이터 처리 단계](#데이터-처리-단계) · [보고와 오류](#보고와-오류) · [정확도](#정확도) · [한계](#한계) · [개발](#개발)
+**차례:** [왜 만들었나](#왜-만들었나) · [설치](#설치) · [처음 써 보기](#처음-써-보기) · [MCP 서버](#mcp-서버) · [파일 읽기](#파일-읽기) · [그림](#그림) · [피팅](#피팅) · [피크, 넓이, 값 읽기](#피크-넓이-값-읽기) · [데이터 처리 단계](#데이터-처리-단계) · [보고와 오류](#보고와-오류) · [정확도](#정확도) · [한계](#한계) · [개발](#개발)
 
 ## 왜 만들었나
 
@@ -92,6 +92,7 @@ nungeum plot examples/decay.json
 | `fit 요청` | 피팅 |
 | `peaks 요청` | 피크나 골 찾기 |
 | `integrate 요청` | x 구간별 넓이 |
+| `values 요청` | 주어진 x의 y, y가 어떤 값이 되는 x |
 | `transform 요청` | 데이터 처리, CSV 저장 |
 | `models [모델]` | 피팅 모델 목록, 또는 한 모델의 매개변수 |
 | `schema 명령` | 요청의 JSON 스키마 |
@@ -108,7 +109,7 @@ nungeum plot examples/decay.json
 {"mcpServers": {"nungeum": {"command": "/path/to/nungeum", "args": ["mcp"]}}}
 ```
 
-도구는 `inspect`, `plot`, `fit`, `peaks`, `integrate`, `transform`, `models`, `guide`이고, 명령줄과 같은 JSON을 받는다. `plot`과 `fit`은 미리보기 그림도 돌려준다. 서버의 작업 폴더는 클라이언트가 정하므로 파일은 절대 경로로 적는다.
+도구는 `inspect`, `plot`, `fit`, `peaks`, `integrate`, `values`, `transform`, `models`, `guide`이고, 명령줄과 같은 JSON을 받는다. `plot`과 `fit`은 미리보기 그림도 돌려준다. 서버의 작업 폴더는 클라이언트가 정하므로 파일은 절대 경로로 적는다.
 
 서버는 내 컴퓨터에서 돌고 네트워크 요청을 하지 않는다. 실행한 사용자의 권한으로, 요청에 적힌 파일을 읽고 `output`에 적힌 파일을 쓴다.
 
@@ -200,6 +201,7 @@ nungeum inspect examples/jv.xlsx --sheet JV
 | 요청 안의 행렬. 안쪽 배열 하나가 y 하나다 | `"x": [1, 2, 3], "y": [10, 20], "z": [[1, 2, 3], [4, null, 6]]` |
 
 - `x`, `y`와 나란히 적는 `z`는 색 눈금이다. `label`, `min`, `max`, `scale`(`"log"`), 눈금, `format`을 받는다.
+- 로그 눈금에는 0 이하인 값의 색이 없다. 기본은 비워 두고 경고한다. `"nonpositive": "lowest"`면 가장 낮은 색으로 칠하고, `"blank"`면 경고 없이 비워 둔다.
 - `colormap`은 `viridis`(기본), `plasma`, `inferno`, `grayscale`, `coolwarm`이다. 뒤에 `-r`을 붙이면 뒤집고, 색 목록을 직접 줄 수도 있다. `coolwarm`은 값에 양수와 음수가 섞여 있으면 0을 가운데에 둔다.
 - `show_values`는 칸마다 값을 적는다. `colorbar: false`는 색 막대를 뺀다.
 - 위치가 글자면 항목 축이 된다. 간격이 고르지 않으면 점 사이 가운데에서 칸이 만난다. 빈 칸은 비워 두고, 같은 자리에 값이 여럿이면 평균을 쓰며 보고에 적는다.
@@ -328,7 +330,9 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 | `sine` | `y0`, `amplitude`, `frequency`, `phase` |
 | `expr` | `expr`에 쓴 식의 이름들 |
 
-모델은 `+`로 더하고 앞에 숫자를 붙여 반복한다: `"2 lorentzian + constant"`. 이때 매개변수 이름은 `lorentzian2_center`처럼 성분 이름이 붙는다. `nungeum models "2 lorentzian + constant"`로 이름을 볼 수 있다.
+모델은 `+`로 더하고 앞에 숫자를 붙여 반복한다: `"2 lorentzian + constant"`. 이때 매개변수 이름은 `lorentzian2_center`처럼 성분 이름이 붙는다. 그 매개변수를 가진 성분이 하나뿐이면 `center`처럼 짧게 써도 된다. `nungeum models "2 lorentzian + constant"`로 이름을 볼 수 있다.
+
+합 모델의 상수 배경은 하나다. `"2 exp_decay + constant"`에서는 두 `y0`를 0에 고정하고 `constant1_c`만 피팅하며, 이를 알림에 적는다. `exp_decay`가 여러 개면 `biexp_decay`처럼 평균 수명도 보고한다.
 
 직접 쓴 식:
 
@@ -343,6 +347,21 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 ```
 
 `yerr`에 1σ 불확도 열을 적으면 가중 피팅을 한다. 오차는 환산 카이제곱으로 보정하며, `absolute_sigma`가 `true`면 보정하지 않는다. `predict`에 x 값을 주면 그 점의 피팅값을 돌려준다.
+
+광자 수나 검출기 계수처럼 센 값에는 `yerr`가 필요 없다. `"weights": "poisson"`은 점마다 기대되는 계수로 가중치를 주고, 이때 환산 카이제곱으로 모델이 맞는지 볼 수 있다.
+
+```json
+{
+  "data": "spectrum.csv",
+  "model": "2 gaussian + linear",
+  "range": [13, 16],
+  "weights": "poisson",
+  "figure": {"y": {"label": "Counts", "scale": "log"}},
+  "output": "out/counts.png"
+}
+```
+
+`figure`로 그림의 모양을 바꾼다. `x`와 `y`(이름 또는 [축](#축) 객체), `title`, `legend`, `preset`, `width`, `height`, `unit`, `dpi`, `style`을 받는다. `weights`를 쓰면 아래 패널의 잔차는 불확도로 나눈 값이다.
 
 ### 결과 읽기
 
@@ -362,6 +381,7 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 - `stderr`는 표준오차 1배, `ci95`는 95% 신뢰구간이다.
 - `warnings`는 숫자를 의심할 이유다. 결과와 함께 전한다.
 - R²가 높다고 모델이 맞는 것은 아니다. 잔차를 본다.
+- `yerr`나 `weights`가 없으면 카이제곱은 y² 단위의 값이라 그것만으로는 뜻이 없다.
 
 ### 전역 피팅
 
@@ -385,7 +405,7 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 - `sharing_test`는 따로 피팅한 결과와 비교하고(F 검정, `absolute_sigma`면 카이제곱) 따로 구한 값도 보여 준다. `p`가 작으면 데이터들이 공유한 매개변수에서 서로 맞지 않는다는 뜻이고, 경고가 나온다.
 - `yerr`가 없으면 y 값이 훨씬 큰 데이터가 결과를 좌우한다. 이때는 보고에 적는다.
 
-## 피크와 넓이
+## 피크, 넓이, 값 읽기
 
 ```json
 {
@@ -398,6 +418,14 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 `peaks`는 위치, 높이, 돌출도, 돌출도 절반에서의 폭을 돌려준다. `min_prominence`가 없으면 피크 주변의 잡음과 요동에서 문턱값을 정한다. 이 기본값은 가짜 피크를 줄이는 쪽이라 약한 피크를 놓칠 수 있고, 몇 개를 뺐는지 보고에 적는다. 다른 옵션은 `min_height`, `min_distance`, `max_peaks`, `valleys`다.
 
 `integrate`는 `ranges`에 `[시작, 끝]` 구간 목록을 받아 사다리꼴 공식으로 적분한다.
+
+`values`는 곡선에서 값을 읽는다. 아래는 0 V에서의 전류 밀도와 전류가 0이 되는 전압을 구한다.
+
+```json
+{"data": "iv.csv", "x": "Voltage", "y": "Light", "at": 0, "level": 0}
+```
+
+`at`과 `level`에는 숫자나 목록을, `y`에는 열 이름이나 목록을 준다. 만나는 곳을 측정한 순서대로 모두 적으므로 왕복 스캔은 양쪽 값이 나온다. 가장 높은 점과 낮은 점도 함께 준다. 점 사이의 값은 직선으로 구하므로 잡음이 크면 먼저 다듬거나 모델로 피팅한다.
 
 ## 데이터 처리 단계
 
@@ -415,7 +443,9 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 | `derivative` | 1차·2차 미분 | `order` |
 | `integrate` | 누적 적분 | |
 | `interpolate` | 고른 x 간격으로 바꾸기 | `method`, `n` 또는 `step` |
-| `sort`, `drop_missing` | 정렬, 빠진 값 버리기 | `by`, `columns` |
+| `sort` | 행 정렬. 기본은 x | `by`, `descending` |
+| `drop_missing` | 빠진 값이 있는 행 버리기 | `columns` |
+| `group` | 한 열의 값마다 한 행으로 묶어 평균과 편차 구하기 | `by`(열 이름 또는 목록) |
 
 ```json
 {
@@ -432,6 +462,21 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 단계가 만든 열은 다른 열처럼 `x`, `y`, `z`로 쓸 수 있다.
 
+`group`은 반복 측정을 평균한다. 숫자 열은 이름 그대로 평균이 되고, `PCE_sd`는 표준편차(n − 1), `PCE_se`는 표준오차, `n`은 행의 수다.
+
+```json
+{
+  "data": "batch.csv",
+  "series": [
+    {
+      "type": "bar", "x": "Treatment", "y": "PCE", "yerr": "PCE_sd",
+      "transform": [{"op": "group", "by": "Treatment"}]
+    }
+  ],
+  "output": "out/batch.png"
+}
+```
+
 ## 보고와 오류
 
 `plot`은 크기, 데이터 파일과 SHA-256, 패널별 축·범례 위치·시리즈를 돌려준다. `points_outside_axes`는 축 범위에 가려진 점의 수다. `diagnostics`에는 고칠 것(`warning`)과 알아 둘 것(`info`)이 담긴다.
@@ -439,10 +484,12 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 | 대상 | 코드 |
 |---|---|
 | 글자 | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
-| 범례와 주석 | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
+| 범례와 주석 | `legend_on_data`, `legend_on_annotation`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
 | 데이터 | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `level_not_reached`, `no_room_for_labels`, `nothing_to_draw`, `empty_series`, `empty_panel` |
 | 모양 | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
 | 피팅 | `fit_warning` |
+
+`fit`은 숫자를 의심할 이유를 `warnings`에, 그림의 문제를 `diagnostics`에 적는다.
 
 오류도 JSON이며, 위치와 가능하면 제안을 함께 준다.
 
@@ -460,6 +507,8 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 **SciPy와 비교.** 합성 데이터로 피팅 6건(직선 위 가우시안 두 개, 상대·절대 오차를 쓴 가중 지수 감쇠, 유사 포크트, 로지스틱, 사인)을 `scipy.optimize.curve_fit`과 비교했다. 매개변수 차이는 표준오차의 1e-6배 이내, 표준오차 차이는 0.03% 이내였다. 로렌츠, 이중 지수, 늘어진 지수, 거듭제곱, 힐 모형도 무작위 곡선 40개씩 모두 200건이 같은 최솟값에 도달했고, 표준오차 차이는 0.05% 이내였다.
 
 **전역 피팅과 SciPy 비교.** 합성 데이터 6건(데이터 2~6개)이 `scipy.optimize.least_squares`와 맞았다. 매개변수 차이는 표준오차의 1e-5배 이내, 표준오차 차이는 0.04% 이내였다. 공유가 옳은 경우를 400번 모의했을 때 `p`가 0.05보다 작은 비율은 5%였다.
+
+**계수 가중과 최대가능도 비교.** 푸아송 잡음을 넣은 감쇠와 피크 120건에서, SciPy로 따로 찾은 최대가능도 해와 매개변수 차이가 표준오차의 1e-4배 이내였다. 환산 카이제곱의 평균은 1.00이었다.
 
 **등고선과 matplotlib·SciPy 비교.** 합성 격자 4가지(안장점, 빠진 값, 로그 축)에서 선의 개수가 contourpy와 같고 위치도 파일의 반올림 범위에서 같았다. 채운 넓이의 차이는 패널의 1e-4 이내였다. 보간한 값은 `rescale=True`로 부른 `scipy.interpolate.griddata`와 색으로 구분할 수 있는 범위에서 같았다.
 
