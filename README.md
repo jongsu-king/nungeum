@@ -11,7 +11,11 @@ Scientific graphs and curve fitting for AI agents. Send a JSON request, get a JS
 - **Fits come with reasons for doubt.** Standard errors, convergence, parameter correlation and residual randomness are checked and listed in `warnings`.
 - **Source data is safe.** A file that was read is never overwritten by `fit` or `transform`, and reports carry its SHA-256.
 
-Version 0.1.0 is an early release. It has been tested on synthetic data only.
+Version 0.1.0 is an early release. It has been tested on synthetic data and on a small set of real files: X-ray diffraction, solar-cell J-V, emission spectra, a Franck-Hertz sweep, a temperature log and an NMR spectrum.
+
+## Install
+
+Download the archive for your system from [Releases](https://github.com/jongsu-king/nungeum/releases) and unpack it. The programs are not code-signed: on macOS, clear the download flag with `xattr -d com.apple.quarantine nungeum`; on Windows, SmartScreen may ask for confirmation.
 
 ## Build
 

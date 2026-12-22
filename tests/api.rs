@@ -157,3 +157,15 @@ fn guide_examples_are_valid() {
     }
     assert!(n >= 3, "only {n} examples checked");
 }
+
+#[test]
+fn gaps_and_mixed_sweeps_are_reported() {
+    let x: Vec<f64> = (0..100).map(|i| if i < 50 { i as f64 } else { i as f64 + 200.0 }).collect();
+    let r = ok("plot", json!({"x": "t", "y": "y", "series": [{"x": x, "y": x}]}));
+    assert_eq!(codes(&r), ["gap_in_data"]);
+    let log: Vec<f64> = (0..60).map(|i| 10f64.powf(i as f64 / 10.0)).collect();
+    let r = ok("plot", json!({"x": {"label": "f", "scale": "log"}, "y": "y", "series": [{"x": log, "y": log}]}));
+    assert!(codes(&r).is_empty(), "{r}");
+    let r = ok("integrate", json!({"data": {"columns": {"x": [0, 1, 2, 1, 0], "y": [0, 1, 2, 1, 0]}}}));
+    assert!(r["notes"][0].as_str().unwrap().contains("changes direction"));
+}

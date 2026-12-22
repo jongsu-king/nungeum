@@ -1,0 +1,70 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
+      - name: Tools
+        run: |
+          rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y musl-tools fonts-dejavu-core; fi
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package and try the packaged program
+        run: |
+          name=nungeum-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir -p "dist/$name"
+          python tools/third_party_licenses.py ${{ matrix.target }} "dist/$name/THIRD_PARTY_LICENSES.txt" || python3 tools/third_party_licenses.py ${{ matrix.target }} "dist/$name/THIRD_PARTY_LICENSES.txt"
+          cp README.md README_KO.md CHANGELOG.md LICENSE "dist/$name/"
+          cp -r examples "dist/$name/"
+          rm -rf "dist/$name/examples/out"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/${{ matrix.target }}/release/nungeum.exe "dist/$name/"
+            (cd dist && 7z a "$name.zip" "$name" > /dev/null)
+          else
+            cp target/${{ matrix.target }}/release/nungeum "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          if [ "${{ matrix.target }}" != x86_64-apple-darwin ]; then
+            "dist/$name/nungeum" --version
+            "dist/$name/nungeum" plot examples/panels.json
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "nungeum ${GITHUB_REF_NAME#v}" --notes "See CHANGELOG.md." *

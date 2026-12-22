@@ -834,7 +834,8 @@ pub struct PeakOptions {
     #[serde(default)]
     pub min_height: Option<f64>,
     /// Smallest prominence: how far the peak stands above the higher of its two
-    /// neighbouring valleys. Default: 5× the estimated noise, at least 0.5 % of the y range.
+    /// neighbouring valleys. Default: 5× the point-to-point noise and at least 0.5 % of the
+    /// y range, raised to stand clear of the background ripple when most maxima are ripple.
     #[serde(default)]
     pub min_prominence: Option<f64>,
     /// Smallest separation between peaks, in x units; the higher peak wins.
@@ -860,12 +861,36 @@ pub struct Peak {
     pub right: f64,
 }
 
+/// Size (as one standard deviation) of the fluctuations around a running median,
+/// block by block. Only excursions below the median count, so peaks do not.
+/// `spacing` is the mean distance between maxima in points.
+fn local_ripple(y: &[f64], spacing: usize) -> (Vec<f64>, usize) {
+    let n = y.len();
+    let half = (5 * spacing.max(1)).clamp(5, 200);
+    let step = n.div_ceil(20_000);
+    let depth: Vec<f64> = (0..n)
+        .step_by(step)
+        .map(|i| num::median(&y[i.saturating_sub(half)..(i + half + 1).min(n)]) - y[i])
+        .collect();
+    let block = (10 * half).min(n);
+    let count = n.div_ceil(block);
+    let out = (0..count)
+        .map(|b| {
+            // Two half blocks of overlap on each side keep neighbours consistent.
+            let (a, z) = ((b * block).saturating_sub(block / 2) / step, ((b + 1) * block + block / 2).min(n) / step);
+            let d: Vec<f64> = depth[a..z.min(depth.len())].iter().copied().filter(|v| *v > 0.0).collect();
+            if d.is_empty() { 0.0 } else { num::median(&d) / 0.6745 }
+        })
+        .collect();
+    (out, block)
+}
+
 pub fn find_peaks(x: &[f64], y_in: &[f64], o: &PeakOptions) -> (Vec<Peak>, Value) {
     let n = y_in.len();
     let y: Vec<f64> = if o.valleys { y_in.iter().map(|v| -v).collect() } else { y_in.to_vec() };
     let noise = num::noise_estimate(&y);
     let range = num::min_max(&y).map(|(a, b)| b - a).unwrap_or(0.0);
-    let min_prom = o.min_prominence.unwrap_or((5.0 * noise).max(0.005 * range));
+    let mut min_prom = o.min_prominence.unwrap_or((5.0 * noise).max(0.005 * range));
     let mut peaks: Vec<Peak> = Vec::new();
     let mut i = 1;
     while i + 1 < n {
@@ -922,7 +947,28 @@ pub fn find_peaks(x: &[f64], y_in: &[f64], o: &PeakOptions) -> (Vec<Peak>, Value
         }
     }
     let found = peaks.len();
-    peaks.retain(|p| p.prominence >= min_prom);
+    // Real instruments have ripple that is smoother than point-to-point noise,
+    // and noise that varies along the scan. When most maxima are of that kind,
+    // each peak has to stand clear of the ripple around it.
+    let mut basis = if o.min_prominence.is_some() { "given" } else { "point-to-point noise" };
+    let mut hidden = 0;
+    let mostly_ripple = found >= 30 && num::quantile(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>(), 0.5) < 5.0 * noise;
+    if o.min_prominence.is_none() && o.max_peaks.is_none() && mostly_ripple {
+        let (local, block) = local_ripple(&y, n / found);
+        // Prominence runs from a crest to a trough, so chance alone reaches nearly
+        // twice the largest single excursion expected among n points.
+        let k = 1.7 * (2.0 * (n as f64).ln()).sqrt();
+        let need = |p: &Peak| min_prom.max(k * local[(p.index / block).min(local.len() - 1)]);
+        let before = peaks.iter().filter(|p| p.prominence >= min_prom).count();
+        peaks.retain(|p| p.prominence >= need(p));
+        hidden = before - peaks.len();
+        if hidden > 0 {
+            basis = "local ripple";
+            min_prom = min_prom.max(k * num::median(&local));
+        }
+    } else {
+        peaks.retain(|p| p.prominence >= min_prom);
+    }
     if let Some(h) = o.min_height {
         peaks.retain(|p| if o.valleys { p.y <= h } else { p.y >= h });
     }
@@ -941,11 +987,16 @@ pub fn find_peaks(x: &[f64], y_in: &[f64], o: &PeakOptions) -> (Vec<Peak>, Value
         peaks.truncate(m);
     }
     peaks.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
-    let info = json!({
+    let mut info = json!({
         "local_maxima": found,
         "noise_estimate": crate::table::sig(noise, 4),
         "min_prominence_used": crate::table::sig(min_prom, 4),
+        "threshold_from": basis,
     });
+    if hidden > 0 {
+        info["weaker_maxima_left_out"] = json!(hidden);
+        info["hint"] = json!("set min_prominence to a lower value to list weaker peaks");
+    }
     (peaks, info)
 }
 
@@ -1075,5 +1126,18 @@ mod tests {
         let y = [0.0, 1.0, 0.0];
         assert!((area_between(&x, &y, 0.0, 2.0) - 1.0).abs() < 1e-12);
         assert!((area_between(&x, &y, 0.5, 1.5) - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ripple_is_not_reported_as_peaks() {
+        // Smooth pseudo-random ripple (sum of incommensurate waves) with two real lines.
+        let x: Vec<f64> = (0..2000).map(|i| i as f64).collect();
+        let ripple = |i: f64| [0.71, 0.93, 1.13, 1.37, 1.61, 0.52].iter().enumerate().map(|(k, w)| 0.1 * (w * i + k as f64 * 1.7 + (i * 0.013 * (k + 1) as f64).sin() * 3.0).sin()).sum::<f64>();
+        let y: Vec<f64> = x.iter().map(|&i| 4.0 + ripple(i) + 5.0 * (-((i - 500.0) / 4.0).powi(2)).exp() + 20.0 * (-((i - 1400.0) / 4.0).powi(2)).exp()).collect();
+        let (p, info) = find_peaks(&x, &y, &PeakOptions::default());
+        assert_eq!(p.len(), 2, "{info}");
+        // A clean wave keeps all of its crests.
+        let w: Vec<f64> = x.iter().map(|i| (i * 0.2).sin()).collect();
+        assert_eq!(find_peaks(&x, &w, &PeakOptions::default()).0.len(), 64);
     }
 }

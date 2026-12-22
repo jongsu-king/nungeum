@@ -740,12 +740,34 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
     Ok(Figure { svg: sc.to_svg(), dpi: cv.dpi, report })
 }
 
+/// The widest stretch of x a line crosses without points, when it is far wider
+/// than the usual spacing and a visible part of the whole.
+fn bridged_gap(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    let mut d: Vec<f64> = x.windows(2).map(|w| (w[1] - w[0]).abs()).filter(|v| v.is_finite()).collect();
+    let (lo, hi) = num::min_max(x)?;
+    if d.len() < 30 {
+        return None;
+    }
+    d.sort_by(f64::total_cmp);
+    // Compared with the 95th percentile, so uneven (say logarithmic) spacing passes.
+    let limit = (20.0 * d[d.len() * 95 / 100]).max(0.05 * (hi - lo));
+    (1..x.len())
+        .filter(|&i| (x[i] - x[i - 1]).abs() > limit && y[i].is_finite() && y[i - 1].is_finite())
+        .max_by(|&a, &b| (x[a] - x[a - 1]).abs().total_cmp(&(x[b] - x[b - 1]).abs()))
+        .map(|i| (x[i - 1], x[i]))
+}
+
 fn check_series(rs: &[RS], st: &Style, diags: &mut Vec<Diag>, pi: usize) {
     for (i, s) in rs.iter().enumerate() {
         if s.missing > 0 && s.missing == s.x.len() {
             diags.push(Diag::warn("nothing_to_draw", format!("every point of series {i} is missing or non-finite, so nothing is drawn")).panel(pi));
         } else if s.missing > 0 {
             diags.push(Diag::info("missing_values", format!("series {i} has {} missing or non-finite point(s), left as gaps", s.missing)).panel(pi));
+        }
+        if matches!(s.kind, SeriesKind::Line | SeriesKind::Area | SeriesKind::Step) && s.lw > 0.0 {
+            if let Some((a, b)) = bridged_gap(&s.x, &s.y) {
+                diags.push(Diag::warn("gap_in_data", format!("the line of series {i} runs straight across x = {} to {}, where there are no points; to leave it open, draw the two sides as separate series with a `crop` step", sig(a, 6), sig(b, 6))).panel(pi));
+            }
         }
         let bg = if st.bg.is_none() { Rgba::WHITE } else { st.bg };
         if s.color.contrast(&bg) < 1.5 && s.kind != SeriesKind::Band {

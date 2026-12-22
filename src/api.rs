@@ -316,7 +316,7 @@ pub fn call(tool: &str, req: Value, base: Option<&Path>, image: bool) -> Result<
         }
         "peaks" => {
             let r: PeaksReq = parse(req)?;
-            let d = xy(&r.data, r.x, r.y, None, &r.steps, base)?;
+            let mut d = xy(&r.data, r.x, r.y, None, &r.steps, base)?;
             let (x, y, _) = d.finite();
             let (p, info) = ops::find_peaks(&x, &y, &r.options);
             let list: Vec<Value> = p
@@ -327,7 +327,7 @@ pub fn call(tool: &str, req: Value, base: Option<&Path>, image: bool) -> Result<
         }
         "integrate" => {
             let r: IntegrateReq = parse(req)?;
-            let d = xy(&r.data, r.x, r.y, None, &r.steps, base)?;
+            let mut d = xy(&r.data, r.x, r.y, None, &r.steps, base)?;
             let (x, y, _) = d.finite();
             let (lo, hi) = crate::num::min_max(&x).ok_or_else(|| NgError::new("data", "no usable data points"))?;
             let ranges = if r.ranges.is_empty() { vec![[lo, hi]] } else { r.ranges };
@@ -384,8 +384,12 @@ struct Xy {
 
 impl Xy {
     /// The points where x and y are both numbers, sorted by x when they are not ordered.
-    fn finite(&self) -> (Vec<f64>, Vec<f64>, usize) {
+    fn finite(&mut self) -> (Vec<f64>, Vec<f64>, usize) {
         let mut q: Vec<(f64, f64)> = self.x.iter().copied().zip(self.y.iter().copied()).filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+        let turns = q.windows(3).filter(|w| (w[1].0 - w[0].0) * (w[2].0 - w[1].0) < 0.0).count();
+        if turns > 0 {
+            self.notes.push(format!("x changes direction {turns} time(s); the points were sorted by x, which mixes sweeps or a dwell at one x together. Use `crop` or `filter` to keep one sweep, or another column (time) as x"));
+        }
         q.sort_by(|a, b| a.0.total_cmp(&b.0));
         let n = q.len();
         (q.iter().map(|p| p.0).collect(), q.iter().map(|p| p.1).collect(), n)

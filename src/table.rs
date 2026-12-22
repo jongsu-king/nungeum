@@ -476,6 +476,9 @@ struct Line<'a> {
 }
 
 pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
+    if content.trim_start().starts_with("##") && content.lines().take(20).any(|l| l.trim_start().to_uppercase().starts_with("##JCAMP")) {
+        return parse_jcamp(content);
+    }
     let mut t = Table::default();
     let comment_prefixes: Vec<String> = match &opts.comment {
         Some(c) if !c.is_empty() => vec![c.clone()],
@@ -576,6 +579,21 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
             }
         }
     }
+    // A column that is blank at the end of the file: judge it on the rest.
+    let known: Vec<usize> = (0..ncol).filter(|j| numeric_hits[*j] > 0 && numeric_hits[*j] * 5 >= filled[*j] * 4).collect();
+    let blank: Vec<usize> = (0..ncol).filter(|j| filled[*j] == 0).collect();
+    if !blank.is_empty() && !known.is_empty() {
+        for l in &body {
+            let f = split_line(l.text, delim);
+            if f.len() != ncol || !known.iter().all(|&j| parse_num(&f[j], decimal_comma).is_some()) {
+                continue;
+            }
+            for &j in blank.iter().filter(|j| !is_missing(&f[**j])) {
+                filled[j] += 1;
+                numeric_hits[j] += parse_num(&f[j], decimal_comma).is_some() as usize;
+            }
+        }
+    }
     let numeric: Vec<bool> = (0..ncol).map(|j| filled[j] > 0 && numeric_hits[j] * 5 >= filled[j] * 4).collect();
     let any_numeric = numeric.iter().any(|b| *b);
 
@@ -605,6 +623,52 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
     if opts.header == Some(true) && start == 0 && body.len() > 1 {
         start = 1;
     }
+
+    // --- lines just above that carry the same columns plus more to the right.
+    let wide_row = |l: &Line| -> Option<Vec<String>> {
+        let f = split_line(l.text, delim);
+        let ok = any_numeric && f.len() > ncol && (0..ncol).all(|j| !numeric[j] || (!is_missing(&f[j]) && parse_num(&f[j], decimal_comma).is_some()));
+        ok.then_some(f)
+    };
+    let mut beside: Vec<String> = Vec::new();
+    if let Delim::Char(dch) = delim {
+        let mut first = start;
+        while first > 0 && wide_row(body[first - 1]).is_some() {
+            first -= 1;
+        }
+        if first < start {
+            let rows: Vec<Vec<String>> = body[first..start].iter().filter_map(|l| wide_row(l)).collect();
+            let extra = |f: &Vec<String>| -> Vec<String> { f[ncol..].iter().filter(|s| !is_missing(s)).cloned().collect() };
+            let numbers = rows.iter().filter(|f| extra(f).iter().all(|s| parse_num(s, decimal_comma).is_some())).count();
+            if numbers * 5 >= rows.len() * 4 && rows.iter().any(|f| !extra(f).is_empty()) {
+                // Columns of unequal length: fill the short rows and read again.
+                let width = rows.iter().map(|f| f.len()).max().unwrap();
+                let from = body[first].no;
+                let padded: Vec<String> = content
+                    .lines()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let l = l.trim_end_matches('\r');
+                        let n = split_line(l, delim).len();
+                        if i + 1 >= from && !l.trim().is_empty() && n < width {
+                            format!("{l}{}", dch.to_string().repeat(width - n))
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect();
+                let o = ReadOptions { delimiter: Some(dch.to_string()), ..opts.clone() };
+                let mut t = parse_text(&padded.join("\n"), &o)?;
+                t.notes.push(format!("the columns have different lengths; rows with fewer than {width} fields were filled with missing values"));
+                return Ok(t);
+            }
+            // Instrument settings written beside the first rows.
+            beside = rows.iter().map(|f| extra(f).join(" | ")).filter(|s| !s.is_empty()).collect();
+            t.notes.push(format!("the first {} row(s) carry extra text to the right of the data; it was moved to the metadata", rows.len()));
+            start = first;
+        }
+    }
+    let side = !beside.is_empty();
     let data_start_line = body[start].no;
 
     // --- header: consecutive lines with `ncol` fields directly above the data.
@@ -629,7 +693,15 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
             if text.contains(": ") || text.contains(" = ") || text.trim_end().ends_with(':') {
                 break;
             }
-            let Some(fields) = header_fields(text, delim, ncol) else { break };
+            let mut cut = split_line(text, delim);
+            let fields = if side && cut.len() > ncol {
+                beside.insert(0, cut[ncol..].iter().filter(|s| !is_missing(s)).cloned().collect::<Vec<_>>().join(" | "));
+                cut.truncate(ncol);
+                cut
+            } else {
+                let Some(fields) = header_fields(text, delim, ncol) else { break };
+                fields
+            };
             // A comment line counts as a header only directly above the data.
             if l.comment && !header_block.is_empty() {
                 break;
@@ -649,6 +721,8 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
     for l in lines.iter().filter(|l| l.no < header_first_line) {
         t.meta.push(l.text.trim().to_string());
     }
+
+    t.meta.extend(beside.into_iter().filter(|s| !s.is_empty()));
 
     let mut names: Vec<String> = Vec::new();
     let mut units: Vec<Option<String>> = vec![None; ncol];
@@ -710,7 +784,10 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
     let mut skipped = 0usize;
     let mut first_skipped = 0usize;
     for l in &body[start..] {
-        let f = split_line(l.text, delim);
+        let mut f = split_line(l.text, delim);
+        if side && f.len() > ncol && wide_row(l).is_some() {
+            f.truncate(ncol);
+        }
         if f.len() != ncol {
             skipped += 1;
             if first_skipped == 0 {
@@ -759,6 +836,86 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
 }
 
 /// Header fields when `text` can be read as exactly `ncol` names, else `None`.
+/// JCAMP-DX with plain numbers. Compressed data is refused rather than misread.
+fn parse_jcamp(content: &str) -> Result<Table> {
+    let bad = |m: String| NgError::new("data", format!("JCAMP-DX file: {m}"));
+    let mut t = Table::default();
+    let mut rec: Vec<(String, String)> = Vec::new();
+    for l in content.lines() {
+        let l = l.split("$$").next().unwrap_or("").trim_end();
+        if let Some(r) = l.trim_start().strip_prefix("##") {
+            let (k, v) = r.split_once('=').unwrap_or((r, ""));
+            rec.push((k.to_uppercase().replace([' ', '-', '_', '/'], ""), v.trim().to_string()));
+        } else if let Some(last) = rec.last_mut() {
+            last.1.push('\n');
+            last.1.push_str(l);
+        }
+    }
+    let get = |k: &str| rec.iter().find(|r| r.0 == k).map(|r| r.1.lines().next().unwrap_or("").trim().to_string());
+    let num = |k: &str| get(k).and_then(|v| parse_num(&v, false));
+    let data: Vec<&(String, String)> = rec.iter().filter(|r| matches!(r.0.as_str(), "XYDATA" | "XYPOINTS" | "PEAKTABLE" | "DATATABLE")).collect();
+    let [block] = data[..] else {
+        return Err(bad(format!("expected one data block, found {}", data.len())).hint("export the spectrum as CSV or two-column text"));
+    };
+    let (form, body) = block.1.split_once('\n').unwrap_or((&block.1, ""));
+    let form = form.replace(' ', "").to_uppercase();
+    let plain = |c: char| c.is_ascii_digit() || c.is_whitespace() || "+-.,;eE".contains(c);
+    if let Some(c) = body.chars().find(|c| !plain(*c)) {
+        return Err(bad(format!("the data is compressed or not numeric (found '{c}')")).hint("export the spectrum as CSV or two-column text"));
+    }
+    // Numbers may be packed with only a sign between them.
+    let numbers = |s: &str| -> Result<Vec<f64>> {
+        let mut out = String::new();
+        let mut prev = ' ';
+        for c in s.chars() {
+            if (c == '+' || c == '-') && !matches!(prev, 'e' | 'E') {
+                out.push(' ');
+            }
+            out.push(if c == ',' || c == ';' { ' ' } else { c });
+            prev = c;
+        }
+        out.split_whitespace().map(|w| w.parse::<f64>().map_err(|_| bad(format!("cannot read the number '{w}'")))).collect()
+    };
+    let (xf, yf) = (num("XFACTOR").unwrap_or(1.0), num("YFACTOR").unwrap_or(1.0));
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    if form.starts_with("(X++(Y..Y))") {
+        let mut line_x = Vec::new();
+        for l in body.lines() {
+            let v = numbers(l)?;
+            if let Some((a, ys)) = v.split_first() {
+                line_x.push((y.len(), a * xf));
+                y.extend(ys.iter().map(|v| v * yf));
+            }
+        }
+        let n = y.len();
+        let (Some(a), Some(b)) = (num("FIRSTX"), num("LASTX")) else { return Err(bad("FIRSTX or LASTX is missing".into())) };
+        if n < 2 || num("NPOINTS").is_some_and(|k| k as usize != n) {
+            return Err(bad(format!("{n} points were read but NPOINTS is {}", get("NPOINTS").unwrap_or_default())));
+        }
+        let dx = (b - a) / (n - 1) as f64;
+        // The x written at the start of each line must agree with even spacing.
+        if let Some((i, v)) = line_x.iter().find(|(i, v)| (a + dx * *i as f64 - v).abs() > 1.5 * dx.abs() + 1e-6 * a.abs().max(b.abs())) {
+            return Err(bad(format!("point {i} should be at x = {} but the file says {v}", sig(a + dx * *i as f64, 7))));
+        }
+        x = (0..n).map(|i| a + dx * i as f64).collect();
+    } else if form.starts_with("(XY..XY)") {
+        for p in numbers(body)?.chunks(2) {
+            let [a, b] = p else { return Err(bad("an odd number of values in (XY..XY) data".into())) };
+            x.push(a * xf);
+            y.push(b * yf);
+        }
+    } else {
+        return Err(bad(format!("data form '{form}' is not supported")).hint("export the spectrum as CSV or two-column text"));
+    }
+    for (name, key, data) in [("x", "XUNITS", x), ("y", "YUNITS", y)] {
+        let unit = get(key).filter(|u| !u.is_empty());
+        t.columns.push(Column { name: name.into(), raw: name.into(), unit, data: ColData::Num(data) });
+    }
+    t.meta = rec.iter().filter(|r| !std::ptr::eq(*r, block)).filter(|r| r.0 != "END").map(|r| format!("{} = {}", r.0, r.1.lines().next().unwrap_or(""))).collect();
+    t.format = FormatInfo { delimiter: "jcamp-dx".into(), encoding: String::new(), decimal: ".".into(), data_start_line: 1, header_lines: 0 };
+    Ok(t)
+}
+
 fn header_fields(text: &str, delim: Delim, ncol: usize) -> Option<Vec<String>> {
     let f = split_line(text, delim);
     let texty = |f: &[String]| f.iter().filter(|s| !is_missing(s) && parse_num(s, false).is_none()).count() * 2 >= f.len().max(1);
@@ -1183,5 +1340,33 @@ mod tests {
         assert_eq!(sig(0.1 + 0.2, 6), 0.3);
         assert_eq!(sig(123456.789, 3), 123000.0);
         assert_eq!(sig(-0.000123456, 2), -0.00012);
+    }
+
+    #[test]
+    fn settings_written_beside_the_first_rows() {
+        let t = parse_text("Wavelength (nm),Intensity 1,,file.sp,,,lamp,\n379.9,4.3,,2026-10-02 15:40:27,,exposure,1000 ms,\n380.1,4.2,,,,scans,15,\n380.4,3.7\n380.6,3.8\n380.9,3.9\n381.1,3.8\n", &ReadOptions::default()).unwrap();
+        assert_eq!(t.names(), ["Wavelength", "Intensity 1"]);
+        assert_eq!(t.num("Wavelength").unwrap(), [379.9, 380.1, 380.4, 380.6, 380.9, 381.1]);
+        assert!(t.meta.iter().any(|m| m.contains("1000 ms")), "{:?}", t.meta);
+    }
+
+    #[test]
+    fn columns_of_unequal_length() {
+        let t = parse_text("x1,y1,x2,y2\n1,2,10,20\n2,3,11,21\n3,4,12,22\n4,5\n5,6\n6,7\n7,8\n8,9\n", &ReadOptions::default()).unwrap();
+        assert_eq!(t.names(), ["x1", "y1", "x2", "y2"]);
+        assert_eq!(t.n_rows(), 8);
+        let y2 = t.num("y2").unwrap();
+        assert_eq!(&y2[..3], [20.0, 21.0, 22.0]);
+        assert!(y2[3].is_nan());
+    }
+
+    #[test]
+    fn jcamp_plain_numbers() {
+        let head = "##TITLE=a\n##JCAMP-DX=4.24\n##XUNITS=PPM\n##YUNITS=A\n##FIRSTX=12\n##LASTX=7\n##XFACTOR=1\n##YFACTOR=0.5\n##NPOINTS=6\n";
+        let t = parse_text(&format!("{head}##XYDATA=(X++(Y..Y))\n12 2 4-6\n9 8+10 12\n##END=\n"), &ReadOptions::default()).unwrap();
+        assert_eq!(t.num("x").unwrap(), [12.0, 11.0, 10.0, 9.0, 8.0, 7.0]);
+        assert_eq!(t.num("y").unwrap(), [1.0, 2.0, -3.0, 4.0, 5.0, 6.0]);
+        assert!(parse_text(&format!("{head}##XYDATA=(X++(Y..Y))\n12A23bJ\n##END=\n"), &ReadOptions::default()).is_err());
+        assert!(parse_text(&format!("{head}##XYDATA=(X++(Y..Y))\n12 2 4\n##END=\n"), &ReadOptions::default()).is_err());
     }
 }

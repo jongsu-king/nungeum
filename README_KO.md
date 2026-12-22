@@ -13,6 +13,12 @@ AI 에이전트가 쓰는 과학 그래프·데이터 분석 도구. JSON으로 
 - **피팅은 의심할 이유를 함께 준다.** 표준오차, 수렴 여부, 매개변수 상관, 잔차의 무작위성을 검사해 `warnings`에 적는다.
 - **원본을 지킨다.** `fit`과 `transform`은 읽은 데이터 파일을 덮어쓰지 않고, 보고에 파일의 SHA-256을 남긴다.
 
+0.1.0은 초기 버전이다. 합성 데이터와 소수의 실측 파일(XRD, 태양전지 J-V, 발광 스펙트럼, 프랑크-헤르츠, 온도 기록, NMR)로 시험했다.
+
+## 설치
+
+[Releases](https://github.com/jongsu-king/nungeum/releases)에서 운영체제에 맞는 압축 파일을 받아 푼다. 코드 서명은 없다. macOS에서는 `xattr -d com.apple.quarantine nungeum`으로 다운로드 표시를 지우고, Windows에서는 SmartScreen이 확인을 물을 수 있다.
+
 ## 빌드
 
 ```bash
