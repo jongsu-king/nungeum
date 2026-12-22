@@ -1,0 +1,120 @@
+{
+  "preset": "double",
+  "height": 120,
+  "layout": {
+    "cols": 2,
+    "tags": true
+  },
+  "data": {
+    "iv": "iv.csv",
+    "decay": "decay.csv",
+    "xrd": "spectrum.csv"
+  },
+  "panels": [
+    {
+      "x": "Voltage (V)",
+      "y": {
+        "label": "Current density (mA cm^{-2})",
+        "min": 0,
+        "max": 25
+      },
+      "series": [
+        {
+          "data": "iv",
+          "y": "Light",
+          "label": "Light"
+        },
+        {
+          "data": "iv",
+          "y": "Dark",
+          "label": "Dark",
+          "dash": "dash"
+        }
+      ]
+    },
+    {
+      "x": "Voltage (V)",
+      "y": {
+        "label": "|J| (mA cm^{-2})",
+        "scale": "log"
+      },
+      "series": [
+        {
+          "data": "iv",
+          "y": "Dark",
+          "label": "Dark",
+          "marker": "circle",
+          "marker_fill": "none"
+        }
+      ]
+    },
+    {
+      "x": "Time (ns)",
+      "y": "PL intensity (a.u.)",
+      "series": [
+        {
+          "data": "decay",
+          "type": "scatter",
+          "x": "Time",
+          "y": "PL",
+          "yerr": "err",
+          "label": "Film",
+          "fit": {
+            "model": "exp_decay",
+            "annotate": true,
+            "color": "C1"
+          }
+        }
+      ]
+    },
+    {
+      "x": "2\\theta (\\degree)",
+      "y": "Normalized intensity",
+      "series": [
+        {
+          "data": "xrd",
+          "label": "As made",
+          "transform": [
+            {
+              "op": "baseline"
+            },
+            {
+              "op": "normalize"
+            }
+          ]
+        },
+        {
+          "data": "xrd",
+          "label": "Annealed",
+          "offset": 0.6,
+          "transform": [
+            {
+              "op": "baseline"
+            },
+            {
+              "op": "smooth"
+            },
+            {
+              "op": "normalize"
+            }
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "type": "arrow",
+          "x1": 15.8,
+          "y1": 1.35,
+          "x2": 14.62,
+          "y2": 1.0,
+          "text": "shoulder"
+        }
+      ]
+    }
+  ],
+  "output": [
+    "out/panels.png",
+    "out/panels.pdf",
+    "out/panels.svg"
+  ]
+}

@@ -1,0 +1,36 @@
+[package]
+name = "nungeum"
+version = "0.1.0"
+edition = "2024"
+description = "Scientific graphing and data-analysis engine built to be driven by AI agents (JSON in, JSON + figures out)."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/jongsu-king/nungeum"
+
+[lib]
+name = "nungeum"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nungeum"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_path_to_error = "0.1"
+sha2 = "0.11.3"
+svg2pdf = { version = "0.13.0", default-features = false, features = ["text"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Rendering is slow without optimization; this keeps the tests quick.
+[profile.dev.package."*"]
+opt-level = 2

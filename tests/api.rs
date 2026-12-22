@@ -1,0 +1,159 @@
+use nungeum::api::{TOOLS, call};
+use nungeum::mcp;
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn ok(tool: &str, v: Value) -> Value {
+    call(tool, v, None, false).unwrap_or_else(|e| panic!("{tool}: {e}")).json
+}
+fn err(tool: &str, v: Value) -> nungeum::error::NgError {
+    match call(tool, v, None, false) {
+        Err(e) => e,
+        Ok(r) => panic!("{tool} should fail but gave {}", r.json),
+    }
+}
+fn codes(v: &Value) -> Vec<String> {
+    v["diagnostics"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap().to_string()).collect()
+}
+fn xy() -> Value {
+    json!({"columns": {"x (s)": [1, 2, 3, 4, 5], "y (V)": [1.0, 4.0, 9.0, 16.0, 25.0]}})
+}
+
+#[test]
+fn a_clean_figure_has_nothing_to_fix() {
+    let r = ok("plot", json!({"data": xy(), "series": [{"x": "x", "y": "y"}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["panels"][0]["x"]["label"], "x (s)");
+    assert_eq!(r["panels"][0]["series"][0]["points"], 5);
+}
+
+#[test]
+fn every_series_type_draws() {
+    let x: Vec<f64> = (1..40).map(|i| i as f64 / 4.0).collect();
+    let y: Vec<f64> = x.iter().map(|v| 2.0 + v.sin()).collect();
+    let lo: Vec<f64> = y.iter().map(|v| v - 0.3).collect();
+    let hi: Vec<f64> = y.iter().map(|v| v + 0.3).collect();
+    for scale in ["linear", "log"] {
+        for kind in ["line", "scatter", "bar", "step", "area", "band", "histogram", "function"] {
+            let s = match kind {
+                "function" => json!({"type": kind, "expr": "1 + x", "range": [1, 9]}),
+                "histogram" => json!({"type": kind, "x": y}),
+                "band" => json!({"type": kind, "x": x, "ymin": lo, "ymax": hi}),
+                _ => json!({"type": kind, "x": x, "y": y, "yerr": 0.1, "marker": "star"}),
+            };
+            let r = call("plot", json!({"x": {"label": "x", "scale": scale, "invert": true}, "y": {"label": "y", "scale": scale}, "series": [s]}), None, true)
+                .unwrap_or_else(|e| panic!("{kind} {scale}: {e}"));
+            assert_eq!(&r.image.unwrap()[1..4], b"PNG");
+        }
+    }
+}
+
+#[test]
+fn typos_are_errors_with_a_suggestion() {
+    let e = err("plot", json!({"series": [{"x": [1, 2], "y": [1, 2], "colour": "red"}]}));
+    assert_eq!(e.code, "spec");
+    assert!(e.hint.unwrap().contains("'color'"));
+    let e = err("plot", json!({"data": xy(), "series": [{"x": "x", "y": "yy"}]}));
+    assert_eq!(e.code, "column_not_found");
+    assert_eq!(e.at.as_deref(), Some("series[0].y"));
+}
+
+#[test]
+fn problems_a_reader_would_see_are_reported() {
+    let r = ok("plot", json!({"x": "x", "y": "a very long axis label that cannot possibly fit on this small figure (arbitrary units)", "series": [{"x": [1, 2, 3], "y": [1, 2, 3]}]}));
+    assert!(codes(&r).contains(&"text_off_page".into()), "{r}");
+    let r = ok("plot", json!({"x": "x", "y": {"label": "y", "scale": "log"}, "series": [{"x": [1, 2, 3], "y": [0, 2, 30]}]}));
+    assert!(codes(&r).contains(&"log_nonpositive".into()));
+    let r = ok("plot", json!({"x": {"label": "x", "max": 2}, "y": "y", "series": [{"x": [5, 6], "y": [1, 2]}], "annotations": []}));
+    assert!(codes(&r).contains(&"series_not_visible".into()), "{r}");
+    let r = ok("plot", json!({"x": "x", "y": "y", "series": [{"x": [0, 1], "y": [0, 1]}], "annotations": [
+        {"type": "text", "x": 0.2, "y": 0.6, "text": "one label"}, {"type": "text", "x": 0.21, "y": 0.6, "text": "two label"}]}));
+    assert!(codes(&r).contains(&"text_overlap".into()));
+}
+
+#[test]
+fn the_legend_makes_room_for_itself() {
+    // Noise fills the panel, so no corner is free until the axis is extended.
+    let x: Vec<f64> = (0..200).map(|i| i as f64).collect();
+    let y: Vec<f64> = x.iter().map(|v| (v * 2.7).sin()).collect();
+    let r = ok("plot", json!({"x": "x", "y": "y", "series": [{"x": x, "y": y, "label": "Signal"}]}));
+    assert!(!codes(&r).contains(&"legend_on_data".into()), "{r}");
+    assert!(r["panels"][0]["y"]["max"].as_f64().unwrap() > 1.2);
+}
+
+#[test]
+fn inline_reference_points_sit_beside_a_dataset() {
+    let r = ok("plot", json!({"data": xy(), "x": "x", "y": "y", "series": [{"x": "x", "y": "y", "label": "a"}, {"type": "scatter", "x": [2, 3], "y": [5, 6], "yerr": 0.5, "label": "b"}]}));
+    assert_eq!(r["panels"][0]["series"][1]["points"], 2);
+    // A length mismatch against named columns is still an error.
+    assert_eq!(err("plot", json!({"data": xy(), "series": [{"x": "x", "y": [1, 2]}]})).at.as_deref(), Some("series[0].y"));
+}
+
+#[test]
+fn analysis_tools() {
+    let r = ok("integrate", json!({"data": {"columns": {"x": [0, 1, 2], "y": [0, 1, 0]}}, "ranges": [[0, 2], [0.5, 1.5]]}));
+    assert_eq!(r["areas"][0]["area"], 1.0);
+    assert_eq!(r["areas"][1]["area"], 0.75);
+    let r = ok("fit", json!({"data": xy(), "model": "poly2", "predict": [6]}));
+    assert!((r["predict"][0]["y"].as_f64().unwrap() - 36.0).abs() < 1e-6, "{r}");
+    let r = ok("fit", json!({"data": xy(), "y": "root", "steps": [{"op": "compute", "expr": "sqrt(y)", "as": "root"}], "model": "linear"}));
+    assert!((r["params"]["slope"]["value"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    let r = ok("models", json!({"model": "gaussian + linear"}));
+    assert_eq!(r["params"][0], "gaussian1_height");
+}
+
+#[test]
+fn files_are_written_beside_the_request_and_sources_are_safe() {
+    let dir = std::env::temp_dir().join(format!("nungeum-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("d.csv"), "x,y\n1,2\n2,3\n3,5\n4,4\n").unwrap();
+    let base: Option<&Path> = Some(&dir);
+    call("plot", json!({"data": "d.csv", "series": [{}], "output": ["sub/a.png", "a.pdf", "a.svg"]}), base, false).unwrap();
+    let png = std::fs::read(dir.join("sub/a.png")).unwrap();
+    // 85 mm at 300 dpi.
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1004);
+    assert!(png.windows(4).any(|w| w == b"pHYs"));
+    assert!(std::fs::read(dir.join("a.pdf")).unwrap().starts_with(b"%PDF"));
+    assert!(call("transform", json!({"data": "d.csv", "steps": [{"op": "sort"}], "output": "d.csv"}), base, false).is_err());
+    assert!(call("plot", json!({"data": "d.csv", "series": [{}], "output": "a.jpg"}), base, false).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn mcp_conversation() {
+    let ask = |m: &str, p: Value| mcp::handle(&json!({"jsonrpc": "2.0", "id": 1, "method": m, "params": p})).unwrap();
+    assert_eq!(ask("initialize", json!({"protocolVersion": "2025-06-18"}))["result"]["protocolVersion"], "2025-06-18");
+    assert!(mcp::handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+    let tools = ask("tools/list", json!({}));
+    let list = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(list.len(), TOOLS.len());
+    assert!(list.iter().all(|t| t["inputSchema"]["type"] == "object"));
+    let r = ask("tools/call", json!({"name": "plot", "arguments": {"data": xy(), "series": [{"x": "x", "y": "y"}]}}));
+    assert_eq!(r["result"]["content"][1]["mimeType"], "image/png");
+    let r = ask("tools/call", json!({"name": "plot", "arguments": {"serie": []}}));
+    assert_eq!(r["result"]["isError"], true);
+    assert_eq!(ask("nope", json!({}))["error"]["code"], -32601);
+}
+
+/// The JSON examples in the guide are requests that parse: they fail on the missing files, not on a field.
+#[test]
+fn guide_examples_are_valid() {
+    let mut n = 0;
+    let mut buf = String::new();
+    for line in nungeum::api::GUIDE.lines() {
+        if buf.is_empty() && !line.starts_with('{') {
+            continue;
+        }
+        buf.push_str(line);
+        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+            buf.clear();
+            let tool = if v.get("series").is_some() { "plot" } else if v.get("data").is_some() { "fit" } else { continue };
+            let e = err(tool, v);
+            assert_eq!(e.code, "io", "{e}");
+            n += 1;
+        } else if line.contains('…') {
+            buf.clear();
+        }
+    }
+    assert!(n >= 3, "only {n} examples checked");
+}

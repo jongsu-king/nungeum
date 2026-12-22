@@ -1,0 +1,1496 @@
+//! Figures: from a `FigureSpec` to a laid-out scene and a report about it.
+
+pub mod color;
+pub mod lint;
+pub mod render;
+pub mod resolve;
+pub mod scene;
+pub mod spec;
+pub mod text;
+pub mod ticks;
+
+use crate::error::{NgError, Result, choices_hint};
+use crate::num;
+use crate::table::sig;
+use color::{Rgba, parse_color};
+use lint::Diag;
+use resolve::{Canvas, DataStore, RS, SeriesCtx, Style, dash_pattern};
+use scene::{Anchor, Item, Marker, PathData, Role, Scene, Stroke, TextItem};
+use serde_json::{Map, Value, json};
+use spec::*;
+use std::path::Path;
+use text::Run;
+use ticks::{TickOpts, TickSet};
+
+pub struct Figure {
+    pub svg: String,
+    pub dpi: f64,
+    pub report: Value,
+}
+
+// ---------------------------------------------------------------- axes
+
+struct Ax {
+    spec: AxisSpec,
+    lo: f64,
+    hi: f64,
+    log: bool,
+    cats: Option<Vec<String>>,
+    label: String,
+    ticks: TickSet,
+    runs: Vec<Vec<Run>>,
+    /// Rotation of the tick labels (category axes that would not fit).
+    rot: f64,
+    show_labels: bool,
+}
+
+impl Ax {
+    /// Position along the axis, 0 at the start and 1 at the end. NaN when it has none.
+    fn frac(&self, v: f64) -> f64 {
+        let f = if self.log {
+            if v <= 0.0 {
+                return f64::NAN;
+            }
+            (v.log10() - self.lo.log10()) / (self.hi.log10() - self.lo.log10())
+        } else {
+            (v - self.lo) / (self.hi - self.lo)
+        };
+        let f = if self.spec.invert.unwrap_or(false) { 1.0 - f } else { f };
+        // Far outside the plot the exact position does not matter; keep numbers printable.
+        f.clamp(-50.0, 50.0)
+    }
+    fn contains(&self, v: f64) -> bool {
+        let e = 1e-9;
+        let f = self.frac(v);
+        f >= -e && f <= 1.0 + e
+    }
+    fn label_runs(&self) -> Vec<Run> {
+        text::parse_markup(&self.label).0
+    }
+    fn json(&self) -> Value {
+        let mut o = Map::new();
+        o.insert("label".into(), json!(text::plain(&self.label_runs())));
+        o.insert("min".into(), json!(sig(self.lo, 6)));
+        o.insert("max".into(), json!(sig(self.hi, 6)));
+        if self.log {
+            o.insert("scale".into(), json!("log"));
+        }
+        if self.spec.invert.unwrap_or(false) {
+            o.insert("inverted".into(), json!(true));
+        }
+        o.insert("ticks".into(), json!(self.runs.iter().map(|r| text::plain(r)).collect::<Vec<_>>()));
+        if let Some(e) = self.ticks.exponent {
+            o.insert("tick_factor".into(), json!(format!("1e{e}")));
+        }
+        Value::Object(o)
+    }
+
+    fn update_ticks(&mut self, len: f64, st: &Style, horizontal: bool) -> Result<()> {
+        if let Some(c) = &self.cats {
+            self.ticks = TickSet { major: (0..c.len()).map(|i| i as f64).collect(), step: 1.0, ..Default::default() };
+            self.runs = c.iter().map(|s| text::literal(s)).collect();
+            let room = len / (self.hi - self.lo);
+            let widest = self.runs.iter().map(|r| text::width(r, st.fs)).fold(0.0, f64::max);
+            self.rot = if !horizontal || widest < room * 0.95 { 0.0 } else if room > st.fs * 1.5 { 45.0 } else { 90.0 };
+            return Ok(());
+        }
+        let per = if horizontal { st.fs * 3.0 } else { st.fs * 2.2 };
+        let mut max = ((len / per) as usize).clamp(2, 7);
+        loop {
+            let o = TickOpts {
+                step: self.spec.tick_step,
+                values: self.spec.ticks.as_deref(),
+                labels: self.spec.tick_labels.as_deref(),
+                minor: self.spec.minor,
+                minor_default: st.minor,
+                format: self.spec.format.as_deref(),
+            };
+            self.ticks = if self.log { ticks::log(self.lo, self.hi, max, &o)? } else { ticks::linear(self.lo, self.hi, max, &o)? };
+            self.runs = self.ticks.labels.iter().map(|l| text::parse_markup(l).0).collect();
+            if !horizontal || max <= 2 || o.step.is_some() || o.values.is_some() {
+                return Ok(());
+            }
+            let pos: Vec<(f64, f64)> = self.ticks.major.iter().zip(&self.runs).map(|(v, r)| (self.frac(*v) * len, text::width(r, st.fs))).collect();
+            if pos.windows(2).all(|w| (w[1].0 - w[0].0).abs() > 0.5 * (w[0].1 + w[1].1) + 0.7 * st.fs) {
+                return Ok(());
+            }
+            max -= 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ext {
+    lo: f64,
+    hi: f64,
+    lo_pos: f64,
+    /// Bars and areas stand on zero, so zero belongs on the axis.
+    zero: bool,
+}
+
+impl Ext {
+    fn new() -> Ext {
+        Ext { lo: f64::INFINITY, hi: f64::NEG_INFINITY, lo_pos: f64::INFINITY, zero: false }
+    }
+    fn add(&mut self, v: f64) {
+        if v.is_finite() {
+            self.lo = self.lo.min(v);
+            self.hi = self.hi.max(v);
+            if v > 0.0 {
+                self.lo_pos = self.lo_pos.min(v);
+            }
+        }
+    }
+    fn merge(&mut self, o: &Ext) {
+        self.lo = self.lo.min(o.lo);
+        self.hi = self.hi.max(o.hi);
+        self.lo_pos = self.lo_pos.min(o.lo_pos);
+        self.zero |= o.zero;
+    }
+}
+
+fn axis_range(e: &Ext, a: &AxisSpec, pad: f64, headroom: f64, at: &str) -> Result<(f64, f64)> {
+    let log = a.scale == Some(Scale::Log);
+    for v in [a.min, a.max].into_iter().flatten() {
+        if !v.is_finite() || (log && v <= 0.0) {
+            return Err(NgError::new("spec", format!("axis limit {v} is not possible on a {} axis", if log { "log" } else { "linear" })).at(at));
+        }
+    }
+    if let (Some(a), Some(b)) = (a.min, a.max) {
+        if a >= b {
+            return Err(NgError::new("spec", format!("axis min ({a}) must be below max ({b})")).hint("to run the axis from high to low, add \"invert\": true").at(at));
+        }
+    }
+    let empty = e.lo > e.hi;
+    if log {
+        if !empty && e.hi <= 0.0 && (a.min.is_none() || a.max.is_none()) {
+            return Err(NgError::new("data", "a log axis needs positive values, and this data has none").hint("plot the absolute value (a `compute` step with abs()) or use a linear scale").at(at));
+        }
+        let (mut l, mut h) = if empty { (0.0, 1.0) } else { (e.lo_pos.log10(), e.hi.log10()) };
+        if let Some(v) = a.min {
+            l = v.log10();
+        }
+        if let Some(v) = a.max {
+            h = v.log10();
+        }
+        if h - l < 1e-9 {
+            if a.max.is_none() { h = l + 1.0 } else { l = h - 1.0 }
+        }
+        let p = (h - l) * pad;
+        let l2 = if a.min.is_none() { (l - p).max(-300.0) } else { l };
+        let mut h2 = if a.max.is_none() { h + p } else { h };
+        if a.max.is_none() && headroom > 0.0 {
+            h2 = l2 + (h2 - l2) / (1.0 - headroom);
+        }
+        return Ok((a.min.unwrap_or(10f64.powf(l2)), a.max.unwrap_or(10f64.powf(h2.min(300.0)))));
+    }
+    let (mut l, mut h) = if empty { (0.0, 1.0) } else { (e.lo, e.hi) };
+    if e.zero {
+        l = l.min(0.0);
+        h = h.max(0.0);
+    }
+    if let Some(v) = a.min {
+        l = v;
+    }
+    if let Some(v) = a.max {
+        h = v;
+    }
+    if h - l <= 1e-12 * l.abs().max(h.abs()) {
+        let d = if l == 0.0 { 1.0 } else { 0.1 * l.abs() };
+        if a.max.is_none() {
+            h = l.max(h) + d;
+        }
+        if a.min.is_none() {
+            l -= d;
+        }
+    }
+    let p = (h - l) * pad;
+    let l2 = if a.min.is_some() || (e.zero && l == 0.0) { l } else { l - p };
+    let mut h2 = if a.max.is_some() || (e.zero && h == 0.0) { h } else { h + p };
+    if a.max.is_none() && headroom > 0.0 {
+        h2 = l2 + (h2 - l2) / (1.0 - headroom);
+    }
+    Ok((l2, h2))
+}
+
+// ---------------------------------------------------------------- panels
+
+struct Panel {
+    spec: PanelSpec,
+    rs: Vec<RS>,
+    x: Ax,
+    y: Ax,
+    y2: Option<Ax>,
+    row: usize,
+    col: usize,
+    rowspan: usize,
+    colspan: usize,
+    tag: Option<String>,
+    legend: LegendSpec,
+    entries: Vec<Entry>,
+    fit_text: Vec<Vec<Run>>,
+    /// Plot area [x0, y0, x1, y1].
+    r: [f64; 4],
+    /// Margins: left, right, top, bottom.
+    m: [f64; 4],
+}
+
+impl Panel {
+    fn yax(&self, y2: bool) -> &Ax {
+        if y2 { self.y2.as_ref().unwrap_or(&self.y) } else { &self.y }
+    }
+    fn px(&self, x: f64) -> f64 {
+        self.r[0] + self.x.frac(x) * (self.r[2] - self.r[0])
+    }
+    fn py(&self, y: f64, y2: bool) -> f64 {
+        self.r[3] - self.yax(y2).frac(y) * (self.r[3] - self.r[1])
+    }
+    /// Pixel position of an annotation point.
+    fn at(&self, x: f64, y: f64, c: Coords) -> (f64, f64) {
+        match c {
+            Coords::Data => (self.px(x), self.py(y, false)),
+            Coords::Axes => (self.r[0] + x * (self.r[2] - self.r[0]), self.r[3] - y * (self.r[3] - self.r[1])),
+        }
+    }
+    /// The y where bars and areas stand: zero, or the axis start on a log scale.
+    fn base(&self, y2: bool) -> f64 {
+        let a = self.yax(y2);
+        if a.log { a.lo } else { 0.0 }
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    runs: Vec<Run>,
+    line: Option<Stroke>,
+    marker: Option<(Marker, f64, Rgba, Rgba)>,
+    fill: Option<Rgba>,
+}
+
+fn entries(rs: &[RS], anns: &[Annotation], st: &Style, pal: &[Rgba]) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    let mk = |s: &str| text::parse_markup(s).0;
+    for s in rs {
+        if let Some(l) = &s.label {
+            let filled = matches!(s.kind, SeriesKind::Bar | SeriesKind::Histogram | SeriesKind::Band);
+            let line = (!filled && s.kind != SeriesKind::Scatter && s.lw > 0.0).then(|| Stroke { color: s.color, width: s.lw, dash: s.dash.clone(), round: false });
+            out.push(Entry {
+                runs: mk(l),
+                line,
+                marker: if filled { None } else { s.marker.map(|m| (m, s.ms, s.mfill, s.color)) },
+                fill: (filled || s.kind == SeriesKind::Area).then_some(s.fill),
+            });
+        }
+        if let Some(f) = &s.fit {
+            if let Some(l) = &f.label {
+                out.push(Entry { runs: mk(l), line: Some(Stroke { color: f.color, width: f.lw, dash: f.dash.clone(), round: false }), marker: None, fill: None });
+            }
+        }
+    }
+    for a in anns {
+        if let Annotation::Hline { label: Some(l), color, dash, line_width, .. } | Annotation::Vline { label: Some(l), color, dash, line_width, .. } = a {
+            out.push(Entry { runs: mk(l), line: Some(ref_stroke(color, dash, line_width, st, pal)?), marker: None, fill: None });
+        }
+    }
+    Ok(out)
+}
+
+fn ref_stroke(color: &Option<String>, dash: &Option<Dash>, lw: &Option<f64>, st: &Style, pal: &[Rgba]) -> Result<Stroke> {
+    let c = match color {
+        Some(c) => parse_color(c, pal)?,
+        None => Rgba::rgb(0x55, 0x55, 0x55),
+    };
+    let w = lw.unwrap_or(st.lw * 0.8);
+    let dash = if dash.is_none() { dash_pattern(&Some(Dash::Name("dash".into())), w)? } else { dash_pattern(dash, w)? };
+    Ok(Stroke { color: c, width: w, dash, round: false })
+}
+
+/// Place bars side by side and put category names on one common axis.
+fn arrange_bars(rs: &mut [RS]) -> Result<Option<Vec<String>>> {
+    let idx: Vec<usize> = (0..rs.len()).filter(|i| rs[*i].kind == SeriesKind::Bar).collect();
+    if idx.is_empty() {
+        return Ok(None);
+    }
+    let with_cats = idx.iter().filter(|i| rs[**i].cats.is_some()).count();
+    if with_cats > 0 && with_cats < idx.len() {
+        return Err(NgError::new("spec", "bar series in one panel must all use text categories or all use numbers for x"));
+    }
+    let mut cats: Vec<String> = Vec::new();
+    if with_cats > 0 {
+        for &i in &idx {
+            let names = rs[i].cats.clone().unwrap();
+            rs[i].x = names
+                .iter()
+                .map(|n| {
+                    let k = cats.iter().position(|c| c == n).unwrap_or_else(|| {
+                        cats.push(n.clone());
+                        cats.len() - 1
+                    });
+                    k as f64
+                })
+                .collect();
+        }
+    }
+    let mut xs: Vec<f64> = idx.iter().flat_map(|i| rs[*i].x.iter().copied()).filter(|v| v.is_finite()).collect();
+    xs.sort_by(f64::total_cmp);
+    let gap = xs.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).fold(f64::INFINITY, f64::min);
+    let gap = if gap.is_finite() { gap } else { 1.0 };
+    let n = idx.len() as f64;
+    for (k, &i) in idx.iter().enumerate() {
+        let s = &mut rs[i];
+        let w = gap * s.bar_width / n;
+        s.bars = s.x.iter().zip(&s.y).map(|(x, y)| [x - gap * s.bar_width / 2.0 + k as f64 * w, x - gap * s.bar_width / 2.0 + (k as f64 + 1.0) * w, 0.0, *y]).collect();
+    }
+    Ok((with_cats > 0).then_some(cats))
+}
+
+fn x_extent(rs: &[RS]) -> Ext {
+    let mut e = Ext::new();
+    for s in rs {
+        if let Some((_, r, _)) = &s.func {
+            r.iter().flatten().for_each(|v| e.add(*v));
+            continue;
+        }
+        for b in &s.bars {
+            e.add(b[0]);
+            e.add(b[1]);
+        }
+        if s.bars.is_empty() {
+            for (i, x) in s.x.iter().enumerate() {
+                e.add(*x);
+                if let Some(d) = &s.xerr {
+                    e.add(x - d[i]);
+                    e.add(x + d[i]);
+                }
+            }
+        }
+        if let Some(f) = &s.fit {
+            f.curve_x.iter().for_each(|v| e.add(*v));
+        }
+    }
+    e
+}
+
+/// y extent of the series on one axis, counting only what is inside the x limits.
+fn y_extent(rs: &[RS], y2: bool, xa: &AxisSpec) -> Ext {
+    let (lo, hi) = (xa.min.unwrap_or(f64::NEG_INFINITY), xa.max.unwrap_or(f64::INFINITY));
+    let inside = |x: f64| x >= lo && x <= hi;
+    let mut e = Ext::new();
+    for s in rs.iter().filter(|s| s.y2 == y2) {
+        if matches!(s.kind, SeriesKind::Bar | SeriesKind::Histogram | SeriesKind::Area) {
+            e.zero = true;
+        }
+        for (i, x) in s.x.iter().enumerate() {
+            if !inside(*x) {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (&s.ylo, &s.yhi) {
+                e.add(a[i]);
+                e.add(b[i]);
+            }
+            if s.kind != SeriesKind::Band {
+                e.add(s.y[i]);
+                if let Some(d) = &s.yerr {
+                    e.add(s.y[i] - d[i]);
+                    e.add(s.y[i] + d[i]);
+                }
+            }
+        }
+        if let Some(f) = &s.fit {
+            for (i, x) in f.curve_x.iter().enumerate() {
+                if inside(*x) {
+                    e.add(f.curve_y[i]);
+                    f.comps.iter().for_each(|c| e.add(c.1[i]));
+                }
+            }
+        }
+    }
+    e
+}
+
+fn sample_functions(rs: &mut [RS], xs: &AxisSpec, e: &Ext, at: &str) -> Result<()> {
+    let log = xs.scale == Some(Scale::Log);
+    for (i, s) in rs.iter_mut().enumerate() {
+        let Some((f, range, n)) = &s.func else { continue };
+        let (a, b) = match range {
+            Some(r) => (r[0].min(r[1]), r[0].max(r[1])),
+            None => {
+                let lo = xs.min.unwrap_or(if log { e.lo_pos } else { e.lo });
+                let hi = xs.max.unwrap_or(e.hi);
+                if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+                    return Err(NgError::new("spec", "a `function` series needs `range` when nothing else sets the x axis")
+                        .hint("add \"range\": [0, 10], or `min` and `max` on the x axis")
+                        .at(format!("{at}series[{i}]")));
+                }
+                (lo, hi)
+            }
+        };
+        let n = *n;
+        s.x = (0..n)
+            .map(|k| {
+                let t = k as f64 / (n - 1) as f64;
+                if log && a > 0.0 { 10f64.powf(a.log10() + t * (b / a).log10()) } else { a + t * (b - a) }
+            })
+            .collect();
+        s.y = s.x.iter().map(|x| f.eval(&[*x])).collect();
+        s.missing = s.y.iter().filter(|v| !v.is_finite()).count();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- boxes inside the plot (legend, fit results)
+
+struct BoxAt {
+    name: &'static str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    hits: usize,
+}
+
+const SPOTS: &[(&str, f64, f64)] = &[
+    ("top-right", 1.0, 0.0),
+    ("top-left", 0.0, 0.0),
+    ("bottom-right", 1.0, 1.0),
+    ("bottom-left", 0.0, 1.0),
+    ("right", 1.0, 0.5),
+    ("left", 0.0, 0.5),
+    ("top", 0.5, 0.0),
+    ("bottom", 0.5, 1.0),
+    ("center", 0.5, 0.5),
+];
+
+fn place(r: &[f64; 4], w: f64, h: f64, inset: f64, want: Option<&str>, pts: &[(f64, f64)]) -> Result<BoxAt> {
+    let mut best: Option<BoxAt> = None;
+    let want = want.map(|s| s.to_lowercase().replace([' ', '_'], "-").replace("upper", "top").replace("lower", "bottom")).filter(|s| s != "best" && s != "auto");
+    if let Some(n) = &want {
+        if !SPOTS.iter().any(|s| s.0 == n) {
+            let mut names: Vec<String> = SPOTS.iter().map(|s| s.0.to_string()).collect();
+            names.extend(["best".into(), "outside-right".into()]);
+            return Err(NgError::new("spec", format!("unknown legend position '{n}'")).hint(choices_hint(n, "positions", &names)));
+        }
+    }
+    for (name, fx, fy) in SPOTS {
+        if want.as_ref().map(|n| n != name).unwrap_or(*name == "center") {
+            continue;
+        }
+        let x = r[0] + inset + fx * (r[2] - r[0] - 2.0 * inset - w);
+        let y = r[1] + inset + fy * (r[3] - r[1] - 2.0 * inset - h);
+        let hits = pts.iter().filter(|p| p.0 > x - 1.0 && p.0 < x + w + 1.0 && p.1 > y - 1.0 && p.1 < y + h + 1.0).count();
+        if best.as_ref().is_none_or(|b| hits < b.hits) {
+            best = Some(BoxAt { name, x, y, w, h, hits });
+        }
+    }
+    Ok(best.unwrap())
+}
+
+/// Points along everything drawn from data, about 2 pt apart, inside the plot.
+fn ink(p: &Panel) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let r = p.r;
+    let mut poly = |xs: &[f64], ys: &[f64], y2: bool, joined: bool| {
+        let mut prev: Option<(f64, f64)> = None;
+        for (x, y) in xs.iter().zip(ys) {
+            let q = (p.px(*x), p.py(*y, y2));
+            if !(q.0.is_finite() && q.1.is_finite()) {
+                prev = None;
+                continue;
+            }
+            if let (Some(a), true) = (prev, joined) {
+                let d = (q.0 - a.0).hypot(q.1 - a.1);
+                let n = (d / 2.0).min(2000.0) as usize;
+                for k in 1..n {
+                    let t = k as f64 / n as f64;
+                    out.push((a.0 + t * (q.0 - a.0), a.1 + t * (q.1 - a.1)));
+                }
+            }
+            out.push(q);
+            prev = Some(q);
+        }
+    };
+    for s in &p.rs {
+        for b in &s.bars {
+            let base = p.base(s.y2);
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let x = b[0] + t * (b[1] - b[0]);
+                poly(&[x, x], &[base, b[3]], s.y2, true);
+            }
+        }
+        if let (Some(a), Some(b)) = (&s.ylo, &s.yhi) {
+            poly(&s.x, a, s.y2, true);
+            poly(&s.x, b, s.y2, true);
+        } else if s.bars.is_empty() {
+            poly(&s.x, &s.y, s.y2, s.kind != SeriesKind::Scatter && s.lw > 0.0);
+        }
+        if let Some(d) = &s.yerr {
+            for i in 0..s.x.len() {
+                poly(&[s.x[i], s.x[i]], &[s.y[i] - d[i], s.y[i] + d[i]], s.y2, true);
+            }
+        }
+        if let Some(f) = &s.fit {
+            poly(&f.curve_x, &f.curve_y, s.y2, true);
+        }
+    }
+    out.retain(|q| q.0 >= r[0] && q.0 <= r[2] && q.1 >= r[1] && q.1 <= r[3]);
+    out
+}
+
+struct LegendDims {
+    fs: f64,
+    cols: usize,
+    rows: usize,
+    colw: f64,
+    handle: f64,
+    line: f64,
+    w: f64,
+    h: f64,
+}
+
+fn legend_dims(p: &Panel, st: &Style) -> Option<LegendDims> {
+    if p.entries.is_empty() || p.legend.show == Some(false) {
+        return None;
+    }
+    let fs = p.legend.font_size.unwrap_or(st.fs);
+    let cols = p.legend.columns.unwrap_or(1).clamp(1, p.entries.len());
+    let rows = p.entries.len().div_ceil(cols);
+    let handle = fs * 2.0;
+    let tw = p.entries.iter().map(|e| text::width(&e.runs, fs)).fold(0.0, f64::max);
+    let colw = handle + 0.5 * fs + tw + fs;
+    let line = fs * 1.35;
+    let mut w = colw * cols as f64 - fs;
+    let mut h = line * rows as f64;
+    if let Some(t) = &p.legend.title {
+        w = w.max(text::width(&text::parse_markup(t).0, fs));
+        h += line;
+    }
+    Some(LegendDims { fs, cols, rows, colw, handle, line, w, h })
+}
+
+fn is_outside(l: &LegendSpec) -> bool {
+    l.position.as_deref().is_some_and(|s| s.to_lowercase().replace([' ', '_'], "-").starts_with("outside"))
+}
+
+// ---------------------------------------------------------------- building
+
+fn panel_specs(spec: &FigureSpec) -> Result<Vec<PanelSpec>> {
+    if spec.panels.is_empty() {
+        return Ok(vec![PanelSpec {
+            x: spec.x.clone(),
+            y: spec.y.clone(),
+            y2: spec.y2.clone(),
+            series: spec.series.clone(),
+            legend: spec.legend.clone(),
+            annotations: spec.annotations.clone(),
+            ..Default::default()
+        }]);
+    }
+    if !spec.series.is_empty() || !spec.annotations.is_empty() || spec.x.is_some() || spec.y.is_some() || spec.y2.is_some() || spec.legend.is_some() {
+        return Err(NgError::new("spec", "with `panels`, the fields `x`, `y`, `y2`, `series`, `legend` and `annotations` belong inside each panel")
+            .hint("move them into the entries of `panels`"));
+    }
+    Ok(spec.panels.clone())
+}
+
+fn make_axis(s: Option<&Short<AxisSpec>>, default_label: Option<String>) -> Ax {
+    let spec = s.map(|s| s.0.clone()).unwrap_or_default();
+    let label = spec.label.clone().or(default_label).unwrap_or_default();
+    Ax { log: spec.scale == Some(Scale::Log), spec, lo: 0.0, hi: 1.0, cats: None, label, ticks: TickSet::default(), runs: Vec::new(), rot: 0.0, show_labels: true }
+}
+
+pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
+    let specs = panel_specs(spec)?;
+    let (rows, cols) = resolve::grid_shape(spec, specs.len());
+    let (st, cv) = resolve::resolve_style(spec, rows, cols)?;
+    let lay = spec.layout.clone().unwrap_or_default();
+    let mut store = DataStore::new(spec, base)?;
+    let mut diags: Vec<Diag> = Vec::new();
+    let mut panels: Vec<Panel> = Vec::new();
+    let mut pals: Vec<Vec<Rgba>> = Vec::new();
+    let mut used = vec![false; rows * cols];
+
+    for (pi, ps) in specs.iter().enumerate() {
+        let at = if spec.panels.is_empty() { String::new() } else { format!("panels[{pi}].") };
+        let auto = ps.series.iter().filter(|s| s.color.is_none()).count();
+        let pal = color::palette(st.palette.as_ref(), auto).map_err(|e| e.at("style.palette"))?;
+        let xspec = ps.x.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let mut slot = 0;
+        let mut rs = Vec::new();
+        for (si, ss) in ps.series.iter().enumerate() {
+            let cx = SeriesCtx { style: &st, palette: &pal, xlog: xspec.scale == Some(Scale::Log), at: si.to_string() };
+            let r = resolve::resolve_series(ss, &mut store, &cx, &mut slot, &mut diags, pi).map_err(|mut e| {
+                let inner = e.at.take().map(|a| format!(".{a}")).unwrap_or_default();
+                e.at(format!("{at}series[{si}]{inner}"))
+            })?;
+            rs.push(r);
+        }
+        if ps.series.is_empty() {
+            diags.push(Diag::warn("empty_panel", "the panel has no series").panel(pi));
+        }
+        let cats = arrange_bars(&mut rs).map_err(|e| e.at(format!("{at}series")))?;
+        if cats.is_some() && xspec.scale == Some(Scale::Log) {
+            return Err(NgError::new("spec", "a category axis cannot be logarithmic").at(format!("{at}x.scale")));
+        }
+        let ex = x_extent(&rs);
+        sample_functions(&mut rs, &xspec, &ex, &at)?;
+
+        let first = |f: &dyn Fn(&RS) -> Option<String>, y2: Option<bool>| -> Option<String> {
+            // A default label only when every series agrees on it.
+            let mut v: Vec<String> = rs.iter().filter(|s| y2.is_none_or(|b| s.y2 == b)).filter_map(f).collect();
+            v.dedup();
+            if v.len() == 1 { v.pop() } else { None }
+        };
+        let mut x = make_axis(ps.x.as_ref(), first(&|s| s.xlabel.clone(), None));
+        let y = make_axis(ps.y.as_ref(), first(&|s| s.ylabel.clone(), Some(false)));
+        let has_y2 = rs.iter().any(|s| s.y2);
+        if ps.y2.is_some() && !has_y2 {
+            diags.push(Diag::warn("unused_y2", "`y2` is set but no series uses it; add \"axis\": \"y2\" to a series").panel(pi));
+        }
+        let y2 = has_y2.then(|| make_axis(ps.y2.as_ref(), first(&|s| s.ylabel.clone(), Some(true))));
+        x.cats = cats;
+        for (name, a) in [("x", Some(&x)), ("y", Some(&y)), ("y2", y2.as_ref())] {
+            let Some(a) = a else { continue };
+            for w in text::parse_markup(&a.label).1 {
+                diags.push(Diag::warn("markup", w).panel(pi));
+            }
+            if a.label.trim().is_empty() && !rs.is_empty() {
+                diags.push(Diag::warn("no_axis_label", format!("the {name} axis has no label; set `{name}` to a title with its unit")).panel(pi));
+            }
+            if a.log {
+                let bad = rs.iter().filter(|s| name == "x" || s.y2 == (name == "y2")).flat_map(|s| if name == "x" { s.x.iter() } else { s.y.iter() }).filter(|v| **v <= 0.0).count();
+                if bad > 0 {
+                    diags.push(Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero cannot be shown on the log {name} axis and are left out")).panel(pi));
+                }
+            }
+        }
+
+        let cell = |r: usize, c: usize| r * cols + c;
+        let (rowspan, colspan) = (ps.rowspan.unwrap_or(1).max(1), ps.colspan.unwrap_or(1).max(1));
+        let fits = |r: usize, c: usize, used: &[bool]| r + rowspan <= rows && c + colspan <= cols && (r..r + rowspan).all(|i| (c..c + colspan).all(|j| !used[cell(i, j)]));
+        let spot = match (ps.row, ps.col) {
+            (Some(r), Some(c)) => fits(r, c, &used).then_some((r, c)),
+            (r0, c0) => (0..rows * cols).map(|k| (k / cols, k % cols)).find(|(r, c)| r0.is_none_or(|v| v == *r) && c0.is_none_or(|v| v == *c) && fits(*r, *c, &used)),
+        };
+        let Some((row, col)) = spot else {
+            return Err(NgError::new("spec", format!("no free grid cell for panel {pi} in a {rows} × {cols} layout")).hint("check `row`, `col`, `rowspan`, `colspan`, or set `layout.rows` and `layout.cols`").at(format!("panels[{pi}]")));
+        };
+        for i in row..row + rowspan {
+            for j in col..col + colspan {
+                used[cell(i, j)] = true;
+            }
+        }
+        let mut fit_text = Vec::new();
+        let many = rs.iter().filter(|s| s.fit.as_ref().is_some_and(|f| f.annotate.is_some())).count() > 1;
+        for s in &rs {
+            if let Some(a) = s.fit.as_ref().and_then(|f| f.annotate.as_ref()) {
+                if let (true, Some(l)) = (many, &s.label) {
+                    fit_text.push(text::bold(text::parse_markup(l).0));
+                }
+                fit_text.extend(a.iter().map(|l| text::parse_markup(l).0));
+            }
+        }
+        let e = entries(&rs, &ps.annotations, &st, &pal).map_err(|e| e.at(format!("{at}annotations")))?;
+        check_series(&rs, &st, &mut diags, pi);
+        let tag = ps.tag.clone().or_else(|| lay.tags.unwrap_or(false).then(|| ((b'a' + (pi % 26) as u8) as char).to_string()));
+        panels.push(Panel { spec: ps.clone(), rs, x, y, y2, row, col, rowspan, colspan, tag, legend: ps.legend.as_ref().map(|l| l.0.clone()).unwrap_or_default(), entries: e, fit_text, r: [0.0; 4], m: [0.0; 4] });
+        pals.push(pal);
+    }
+
+    // Lay out; if the legend has no empty corner, make room above the data and lay out again.
+    let mut head = vec![0.0; panels.len()];
+    set_ranges(&mut panels, &lay, &head)?;
+    layout(&mut panels, spec, &st, &cv, &lay, rows, cols)?;
+    let mut again = false;
+    for (i, p) in panels.iter().enumerate() {
+        let (hits, h) = inner_boxes(p, &st)?;
+        let ph = p.r[3] - p.r[1];
+        if hits > 0 && p.y.spec.max.is_none() && p.y.spec.invert != Some(true) && h < 0.45 * ph {
+            head[i] = (h + 1.2 * st.fs) / ph;
+            again = true;
+        }
+    }
+    if again {
+        set_ranges(&mut panels, &lay, &head)?;
+        layout(&mut panels, spec, &st, &cv, &lay, rows, cols)?;
+    }
+
+    let mut sc = Scene { w: cv.w, h: cv.h, font: st.font.clone(), background: st.bg, clips: panels.iter().map(|p| p.r).collect(), items: Vec::new() };
+    if let Some(t) = &spec.title {
+        let (runs, w) = text::parse_markup(t);
+        diags.extend(w.into_iter().map(|w| Diag::warn("markup", w)));
+        sc.items.push(Item::Text(TextItem { x: cv.w / 2.0, y: 0.35 * st.fs + st.title_fs * 0.85, runs, size: st.title_fs, anchor: Anchor::Middle, rotate: 0.0, color: Rgba::BLACK, role: Role::Title, panel: None, what: format!("title \"{t}\"") }));
+    }
+    let mut reports = Vec::new();
+    for (i, p) in panels.iter().enumerate() {
+        reports.push(draw_panel(&mut sc, p, i, &st, &pals[i], &mut diags)?);
+    }
+    lint::check_scene(&sc, &mut diags);
+
+    let warnings = diags.iter().filter(|d| d.level == "warning").count();
+    let mm = 25.4 / 72.0;
+    let report = json!({
+        "ok": warnings == 0,
+        "size_mm": [sig(cv.w * mm, 4), sig(cv.h * mm, 4)],
+        "size_px": [(cv.w / 72.0 * cv.dpi).round(), (cv.h / 72.0 * cv.dpi).round()],
+        "dpi": cv.dpi,
+        "data": store.sources,
+        "panels": reports,
+        "diagnostics": diags,
+    });
+    Ok(Figure { svg: sc.to_svg(), dpi: cv.dpi, report })
+}
+
+fn check_series(rs: &[RS], st: &Style, diags: &mut Vec<Diag>, pi: usize) {
+    for (i, s) in rs.iter().enumerate() {
+        if s.missing > 0 && s.missing == s.x.len() {
+            diags.push(Diag::warn("nothing_to_draw", format!("every point of series {i} is missing or non-finite, so nothing is drawn")).panel(pi));
+        } else if s.missing > 0 {
+            diags.push(Diag::info("missing_values", format!("series {i} has {} missing or non-finite point(s), left as gaps", s.missing)).panel(pi));
+        }
+        let bg = if st.bg.is_none() { Rgba::WHITE } else { st.bg };
+        if s.color.contrast(&bg) < 1.5 && s.kind != SeriesKind::Band {
+            diags.push(Diag::warn("low_contrast", format!("series {i} ({}) is hard to see on the background", s.color.hex())).panel(pi));
+        }
+        for (j, o) in rs.iter().enumerate().take(i) {
+            if o.color == s.color && o.kind == s.kind && o.dash == s.dash && o.marker == s.marker && o.mfill == s.mfill && o.label != s.label {
+                diags.push(Diag::warn("same_look", format!("series {j} and {i} look the same; change a color, dash or marker")).panel(pi));
+            }
+        }
+    }
+    let drawn = rs.iter().filter(|s| s.kind != SeriesKind::Band).count();
+    if drawn > 1 && rs.iter().all(|s| s.label.is_none()) {
+        diags.push(Diag::warn("no_legend", format!("{drawn} series but none has a `label`, so there is no legend to tell them apart")).panel(pi));
+    }
+}
+
+fn set_ranges(panels: &mut [Panel], lay: &LayoutSpec, head: &[f64]) -> Result<()> {
+    let multi = panels.len() > 1;
+    let ex: Vec<Ext> = panels.iter().map(|p| {
+        let mut e = x_extent(&p.rs);
+        for s in p.rs.iter().filter(|s| s.func.is_some()) {
+            s.x.iter().for_each(|v| e.add(*v));
+        }
+        e
+    }).collect();
+    let ey: Vec<Ext> = panels.iter().map(|p| y_extent(&p.rs, false, &p.x.spec)).collect();
+    let place: Vec<(usize, usize)> = panels.iter().map(|p| (p.row, p.col)).collect();
+    let max_row = |c: usize| place.iter().filter(|q| q.1 == c).map(|q| q.0).max().unwrap();
+    for (i, p) in panels.iter_mut().enumerate() {
+        let at = if multi { format!("panels[{i}].") } else { String::new() };
+        let (mut a, mut b, mut h) = (ex[i], ey[i], head[i]);
+        if lay.share_x == Some(true) {
+            (0..place.len()).filter(|j| place[*j].1 == place[i].1).for_each(|j| a.merge(&ex[j]));
+            p.x.show_labels = place[i].0 == max_row(place[i].1);
+        }
+        if lay.share_y == Some(true) {
+            for j in (0..place.len()).filter(|j| place[*j].0 == place[i].0) {
+                b.merge(&ey[j]);
+                h = h.max(head[j]);
+            }
+            p.y.show_labels = !(0..place.len()).any(|j| place[j].0 == place[i].0 && place[j].1 < place[i].1);
+        }
+        if let Some(c) = &p.x.cats {
+            (p.x.lo, p.x.hi) = (p.x.spec.min.unwrap_or(-0.6), p.x.spec.max.unwrap_or(c.len() as f64 - 0.4));
+        } else {
+            (p.x.lo, p.x.hi) = axis_range(&a, &p.x.spec, 0.03, 0.0, &format!("{at}x"))?;
+        }
+        (p.y.lo, p.y.hi) = axis_range(&b, &p.y.spec, 0.05, h, &format!("{at}y"))?;
+        if let Some(y2) = &mut p.y2 {
+            let e = y_extent(&p.rs, true, &p.x.spec);
+            (y2.lo, y2.hi) = axis_range(&e, &y2.spec, 0.05, head[i], &format!("{at}y2"))?;
+        }
+    }
+    Ok(())
+}
+
+fn exponent_runs(e: i32) -> Vec<Run> {
+    text::parse_markup(&format!("×10^{{{e}}}")).0
+}
+
+/// Height taken by the x tick labels below the axis.
+fn x_label_height(a: &Ax, fs: f64) -> f64 {
+    let widest = a.runs.iter().map(|r| text::width(r, fs)).fold(0.0, f64::max);
+    match a.rot {
+        0.0 => fs * 0.8,
+        90.0 => widest,
+        _ => (widest + fs * 0.7) * std::f64::consts::FRAC_1_SQRT_2,
+    }
+}
+
+fn layout(panels: &mut [Panel], spec: &FigureSpec, st: &Style, cv: &Canvas, lay: &LayoutSpec, rows: usize, cols: usize) -> Result<()> {
+    let fs = st.fs;
+    let out = if st.tick_out { st.tl } else { 0.0 };
+    let pad = 0.4 * fs;
+    let top0 = pad + if spec.title.is_some() { st.title_fs * 1.5 } else { 0.0 };
+    let hgap = lay.hgap.unwrap_or(1.2) * fs;
+    let vgap = lay.vgap.unwrap_or(if lay.share_x == Some(true) { 0.7 } else { 1.2 }) * fs;
+    let (mut pw, mut ph) = (cv.w * 0.8 / cols as f64, cv.h * 0.8 / rows as f64);
+    let (mut ml, mut mr, mut mt, mut mb) = (vec![0.0f64; cols], vec![0.0f64; cols], vec![0.0f64; rows], vec![0.0f64; rows]);
+    for _ in 0..4 {
+        ml.fill(0.0);
+        mr.fill(0.0);
+        mt.fill(0.0);
+        mb.fill(0.0);
+        for (i, p) in panels.iter_mut().enumerate() {
+            let w = pw * p.colspan as f64;
+            let h = ph * p.rowspan as f64;
+            let at = |e: NgError| e.at(if spec.panels.is_empty() { "axis".to_string() } else { format!("panels[{i}]") });
+            p.x.update_ticks(w, st, true).map_err(at)?;
+            p.y.update_ticks(h, st, false).map_err(at)?;
+            if let Some(y2) = &mut p.y2 {
+                y2.update_ticks(h, st, false).map_err(at)?;
+            }
+            let yside = |a: &Ax| -> f64 {
+                if !a.show_labels {
+                    return 0.0;
+                }
+                let wmax = a.runs.iter().map(|r| text::width(r, fs)).fold(0.0, f64::max);
+                out + 0.45 * fs + wmax + if a.label.is_empty() { 0.0 } else { 0.6 * fs + st.label_fs }
+            };
+            // Half of the outermost x labels can stick out past the axis.
+            let (mut l_over, mut r_over) = (0.0f64, 0.0f64);
+            if p.x.show_labels {
+                for (v, r) in p.x.ticks.major.iter().zip(&p.x.runs) {
+                    let (f, tw) = (p.x.frac(*v) * w, text::width(r, fs));
+                    let (a, b) = if p.x.rot == 0.0 { (tw / 2.0, tw / 2.0) } else if p.x.rot == 90.0 { (fs / 2.0, fs / 2.0) } else { (tw * 0.75, fs / 2.0) };
+                    l_over = l_over.max(a - f);
+                    r_over = r_over.max(f + b - w);
+                }
+            }
+            let left = yside(&p.y).max(l_over);
+            let mut right = p.y2.as_ref().map(yside).unwrap_or(0.0).max(r_over);
+            if is_outside(&p.legend) {
+                if let Some(d) = legend_dims(p, st) {
+                    right += d.w + fs;
+                }
+            }
+            let mut top: f64 = 0.45 * fs;
+            let has_exp = (p.y.show_labels && p.y.ticks.exponent.is_some()) || p.y2.as_ref().is_some_and(|a| a.ticks.exponent.is_some());
+            if has_exp {
+                top = 1.6 * fs;
+            }
+            if p.spec.title.is_some() {
+                top += 1.4 * st.title_fs;
+            } else if p.tag.is_some() {
+                top = top.max(1.3 * st.title_fs);
+            }
+            let mut bottom = 0.0;
+            if p.x.show_labels {
+                bottom = out + 0.5 * fs + x_label_height(&p.x, fs);
+                if !p.x.label.is_empty() || p.x.ticks.exponent.is_some() {
+                    bottom += 0.5 * fs + 1.1 * st.label_fs;
+                }
+            }
+            p.m = [left, right, top, bottom];
+            ml[p.col] = ml[p.col].max(left);
+            let ce = p.col + p.colspan - 1;
+            mr[ce] = mr[ce].max(right);
+            mt[p.row] = mt[p.row].max(top);
+            let re = p.row + p.rowspan - 1;
+            mb[re] = mb[re].max(bottom);
+        }
+        pw = (cv.w - 2.0 * pad - hgap * (cols - 1) as f64 - ml.iter().sum::<f64>() - mr.iter().sum::<f64>()) / cols as f64;
+        ph = (cv.h - pad - top0 - vgap * (rows - 1) as f64 - mt.iter().sum::<f64>() - mb.iter().sum::<f64>()) / rows as f64;
+        if pw < 2.5 * fs || ph < 2.5 * fs {
+            return Err(NgError::new("layout", format!("no room for the plot area: labels at {fs:.1} pt leave {:.0} × {:.0} pt per panel", pw.max(0.0), ph.max(0.0)))
+                .hint("make the figure larger, reduce style.font_size, shorten labels, or use fewer panels"));
+        }
+    }
+    let x0 = |c: usize| pad + ml[..=c].iter().sum::<f64>() + mr[..c].iter().sum::<f64>() + c as f64 * (pw + hgap);
+    let y0 = |r: usize| top0 + mt[..=r].iter().sum::<f64>() + mb[..r].iter().sum::<f64>() + r as f64 * (ph + vgap);
+    for p in panels.iter_mut() {
+        // Titles and panel letters line up across a row and down a column.
+        p.m[0] = ml[p.col];
+        p.m[2] = mt[p.row];
+        p.r = [x0(p.col), y0(p.row), x0(p.col + p.colspan - 1) + pw, y0(p.row + p.rowspan - 1) + ph];
+    }
+    Ok(())
+}
+
+fn fit_box(p: &Panel, st: &Style) -> Option<(f64, f64)> {
+    let w = p.fit_text.iter().map(|r| text::width(r, st.fs)).fold(0.0, f64::max);
+    (!p.fit_text.is_empty()).then_some((w, p.fit_text.len() as f64 * 1.25 * st.fs))
+}
+
+fn inset(st: &Style) -> f64 {
+    (if st.tick_out { 0.0 } else { st.tl }) + 0.5 * st.fs
+}
+
+/// How badly the automatic boxes collide with data, and the height that would clear them.
+fn inner_boxes(p: &Panel, st: &Style) -> Result<(usize, f64)> {
+    let mut pts = ink(p);
+    let (mut hits, mut height) = (0, 0.0f64);
+    if let Some(d) = legend_dims(p, st).filter(|_| !is_outside(&p.legend)) {
+        let b = place(&p.r, d.w, d.h, inset(st), p.legend.position.as_deref(), &pts).map_err(|e| e.at("legend.position"))?;
+        hits += b.hits;
+        height = height.max(d.h);
+        block(&mut pts, &b);
+    }
+    if let Some((w, h)) = fit_box(p, st) {
+        let b = place(&p.r, w, h, inset(st), None, &pts)?;
+        hits += b.hits;
+        height = height.max(h);
+    }
+    Ok((hits, height))
+}
+
+/// Mark a box as occupied.
+fn block(pts: &mut Vec<(f64, f64)>, b: &BoxAt) {
+    for i in 0..=20 {
+        for j in 0..=20 {
+            let q = (b.x + b.w * i as f64 / 20.0, b.y + b.h * j as f64 / 20.0);
+            // Weighted: covering text is worse than covering a line.
+            pts.extend([q; 5]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn line_path(xs: &[f64], ys: &[f64], p: &Panel, y2: bool) -> String {
+    let mut pd = PathData::new();
+    let pts: Vec<(f64, f64)> = xs.iter().zip(ys).map(|(x, y)| (p.px(*x), p.py(*y, y2))).collect();
+    let ok = |q: &(f64, f64)| q.0.is_finite() && q.1.is_finite();
+    if pts.len() <= 5000 {
+        let mut pen = false;
+        for q in &pts {
+            if !ok(q) {
+                pen = false;
+            } else if pen {
+                pd.line_to(q.0, q.1);
+            } else {
+                pd.move_to(q.0, q.1);
+                pen = true;
+            }
+        }
+        return pd.d;
+    }
+    // Long series: within each 0.15 pt column keep the first, extreme and last points.
+    let mut pen = false;
+    let mut i = 0;
+    while i < pts.len() {
+        if !ok(&pts[i]) {
+            pen = false;
+            i += 1;
+            continue;
+        }
+        let col = (pts[i].0 / 0.15).floor();
+        let (mut lo, mut hi, mut j) = (i, i, i);
+        while j + 1 < pts.len() && ok(&pts[j + 1]) && (pts[j + 1].0 / 0.15).floor() == col {
+            j += 1;
+            if pts[j].1 < pts[lo].1 {
+                lo = j;
+            }
+            if pts[j].1 > pts[hi].1 {
+                hi = j;
+            }
+        }
+        let mut keep = [i, lo.min(hi), lo.max(hi), j];
+        keep.sort();
+        let mut last = usize::MAX;
+        for k in keep {
+            if k == last {
+                continue;
+            }
+            last = k;
+            if pen { pd.line_to(pts[k].0, pts[k].1) } else { pd.move_to(pts[k].0, pts[k].1) };
+            pen = true;
+        }
+        i = j + 1;
+    }
+    pd.d
+}
+
+fn band_path(xs: &[f64], lo: &[f64], hi: &[f64], p: &Panel, y2: bool) -> String {
+    let mut pd = PathData::new();
+    let mut up: Vec<(f64, f64)> = Vec::new();
+    let mut dn: Vec<(f64, f64)> = Vec::new();
+    let mut flush = |up: &mut Vec<(f64, f64)>, dn: &mut Vec<(f64, f64)>| {
+        if up.len() > 1 {
+            dn.reverse();
+            up.append(dn);
+            pd.polygon(up);
+        }
+        up.clear();
+        dn.clear();
+    };
+    for i in 0..xs.len() {
+        let (x, a, b) = (p.px(xs[i]), p.py(lo[i], y2), p.py(hi[i], y2));
+        if x.is_finite() && a.is_finite() && b.is_finite() {
+            up.push((x, b));
+            dn.push((x, a));
+        } else {
+            flush(&mut up, &mut dn);
+        }
+    }
+    flush(&mut up, &mut dn);
+    pd.d
+}
+
+fn draw_series(sc: &mut Scene, p: &Panel, s: &RS, pi: usize) {
+    let clip = Some(pi);
+    let stroke = Stroke { color: s.color, width: s.lw, dash: s.dash.clone(), round: s.dash.is_empty() };
+    if !s.bars.is_empty() {
+        let mut pd = PathData::new();
+        let base = p.py(p.base(s.y2), s.y2);
+        for b in &s.bars {
+            let (x0, x1, y) = (p.px(b[0]), p.px(b[1]), p.py(b[3], s.y2));
+            if x0.is_finite() && x1.is_finite() && y.is_finite() {
+                pd.rect(x0.min(x1), y.min(base), x0.max(x1), y.max(base));
+            }
+        }
+        let edge = (s.kind == SeriesKind::Histogram).then(|| Stroke::solid(sc.background_or_white(), 0.4));
+        sc.items.push(Item::Path { d: pd.d, stroke: edge, fill: Some(s.fill), clip });
+    }
+    if let (SeriesKind::Band, Some(a), Some(b)) = (s.kind, &s.ylo, &s.yhi) {
+        sc.items.push(Item::Path { d: band_path(&s.x, a, b, p, s.y2), stroke: None, fill: Some(s.fill), clip });
+    }
+    if s.kind == SeriesKind::Area {
+        let base = vec![p.base(s.y2); s.x.len()];
+        sc.items.push(Item::Path { d: band_path(&s.x, &base, &s.y, p, s.y2), stroke: None, fill: Some(s.fill), clip });
+    }
+    if matches!(s.kind, SeriesKind::Line | SeriesKind::Area | SeriesKind::Function) && s.lw > 0.0 {
+        sc.items.push(Item::Path { d: line_path(&s.x, &s.y, p, s.y2), stroke: Some(stroke.clone()), fill: None, clip });
+    }
+    if s.kind == SeriesKind::Step && s.x.len() > 1 {
+        let n = s.x.len();
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let l = if i > 0 { 0.5 * (s.x[i - 1] + s.x[i]) } else { s.x[0] - 0.5 * (s.x[1] - s.x[0]) };
+            let r = if i + 1 < n { 0.5 * (s.x[i + 1] + s.x[i]) } else { s.x[n - 1] + 0.5 * (s.x[n - 1] - s.x[n - 2]) };
+            xs.extend([l, r]);
+            ys.extend([s.y[i], s.y[i]]);
+        }
+        sc.items.push(Item::Path { d: line_path(&xs, &ys, p, s.y2), stroke: Some(stroke), fill: None, clip });
+    }
+    // Error bars
+    let mut eb = PathData::new();
+    let cap = (s.ms * 0.45).max(1.0);
+    for i in 0..s.x.len() {
+        let xc = if s.bars.is_empty() { s.x[i] } else { 0.5 * (s.bars[i][0] + s.bars[i][1]) };
+        let (cx, cy) = (p.px(xc), p.py(s.y[i], s.y2));
+        if !(cx.is_finite() && cy.is_finite()) {
+            continue;
+        }
+        if let Some(d) = s.yerr.as_ref().map(|v| v[i]).filter(|d| *d > 0.0) {
+            let top = p.py(s.y[i] + d, s.y2);
+            let bot = p.py(s.y[i] - d, s.y2);
+            // On a log axis the lower end may not exist: run it to the axis.
+            let open = !bot.is_finite();
+            let bot = if open { p.r[3] } else { bot };
+            eb.move_to(cx, top).line_to(cx, bot).move_to(cx - cap, top).line_to(cx + cap, top);
+            if !open {
+                eb.move_to(cx - cap, bot).line_to(cx + cap, bot);
+            }
+        }
+        if let Some(d) = s.xerr.as_ref().map(|v| v[i]).filter(|d| *d > 0.0) {
+            let (a, b) = (p.px(xc - d), p.px(xc + d));
+            if a.is_finite() && b.is_finite() {
+                eb.move_to(a, cy).line_to(b, cy).move_to(a, cy - cap).line_to(a, cy + cap).move_to(b, cy - cap).line_to(b, cy + cap);
+            }
+        }
+    }
+    let ec = if s.bars.is_empty() { s.color } else { Rgba::BLACK };
+    sc.items.push(Item::Path { d: eb.d, stroke: Some(Stroke::solid(ec, (s.lw * 0.7).max(0.4))), fill: None, clip });
+    // Markers: drawn whole when their center is inside the plot.
+    if let (Some(m), true) = (s.marker, s.bars.is_empty()) {
+        let mut pd = PathData::new();
+        for (x, y) in s.x.iter().zip(&s.y) {
+            if p.x.contains(*x) && p.yax(s.y2).contains(*y) {
+                m.add(&mut pd, p.px(*x), p.py(*y, s.y2), s.ms);
+            }
+        }
+        sc.items.push(marker_item(pd.d, m, s.ms, s.mfill, s.color));
+    }
+}
+
+fn marker_item(d: String, m: Marker, ms: f64, fill: Rgba, color: Rgba) -> Item {
+    let outline = m.stroke_only() || fill != color;
+    Item::Path { d, stroke: outline.then(|| Stroke::solid(color, (ms * 0.2).max(0.5))), fill: (!m.stroke_only() && !fill.is_none()).then_some(fill), clip: None }
+}
+
+fn draw_fit(sc: &mut Scene, p: &Panel, s: &RS, pi: usize) {
+    let Some(f) = &s.fit else { return };
+    for (_, ys) in &f.comps {
+        let st = Stroke { color: f.color.with_alpha(0.7), width: f.lw * 0.7, dash: vec![2.5, 1.5], round: false };
+        sc.items.push(Item::Path { d: line_path(&f.curve_x, ys, p, s.y2), stroke: Some(st), fill: None, clip: Some(pi) });
+    }
+    let st = Stroke { color: f.color, width: f.lw, dash: f.dash.clone(), round: f.dash.is_empty() };
+    sc.items.push(Item::Path { d: line_path(&f.curve_x, &f.curve_y, p, s.y2), stroke: Some(st), fill: None, clip: Some(pi) });
+}
+
+fn anchor_of(s: Option<&str>) -> Result<(Anchor, f64)> {
+    let l = s.unwrap_or("bottom-left").to_lowercase().replace(['_', ' '], "-");
+    let (mut h, mut v) = (Anchor::Middle, 0.5);
+    for w in l.split('-') {
+        match w {
+            "left" => h = Anchor::Start,
+            "right" => h = Anchor::End,
+            "top" => v = 0.0,
+            "bottom" => v = 1.0,
+            "center" | "middle" => {}
+            _ => {
+                let names: Vec<String> = ["bottom-left", "bottom-right", "top-left", "top-right", "center", "left", "right", "top", "bottom"].iter().map(|s| s.to_string()).collect();
+                return Err(NgError::new("spec", format!("unknown anchor '{l}'")).hint(choices_hint(&l, "anchors", &names)));
+            }
+        }
+    }
+    Ok((h, v))
+}
+
+fn draw_annotation(sc: &mut Scene, p: &Panel, a: &Annotation, pi: usize, st: &Style, pal: &[Rgba], ink: &[(f64, f64)], diags: &mut Vec<Diag>) -> Result<()> {
+    let col = |c: &Option<String>, d: Rgba| c.as_ref().map(|c| parse_color(c, pal)).unwrap_or(Ok(d));
+    let [x0, y0, x1, y1] = p.r;
+    let clip = Some(pi);
+    let off = |diags: &mut Vec<Diag>, what: String, q: (f64, f64)| {
+        if !(q.0 >= x0 - 1.0 && q.0 <= x1 + 1.0 && q.1 >= y0 - 1.0 && q.1 <= y1 + 1.0) {
+            diags.push(Diag::warn("annotation_outside", format!("{what} lies outside the plot area")).panel(pi));
+        }
+    };
+    let texts = |sc: &mut Scene, s: &str, q: (f64, f64), an: (Anchor, f64), size: f64, rot: f64, c: Rgba, diags: &mut Vec<Diag>| {
+        let lines: Vec<&str> = s.split('\n').collect();
+        let lh = 1.25 * size;
+        let h = lh * (lines.len() - 1) as f64 + 0.75 * size;
+        let what = format!("annotation \"{}\"", s.replace('\n', " / "));
+        for (k, l) in lines.iter().enumerate() {
+            let (runs, w) = text::parse_markup(l);
+            diags.extend(w.into_iter().map(|w| Diag::warn("markup", w).panel(pi)));
+            let dy = -an.1 * h + 0.75 * size + k as f64 * lh;
+            let a = rot.to_radians();
+            let item = TextItem { x: q.0 + dy * a.sin(), y: q.1 + dy * a.cos(), runs, size, anchor: an.0, rotate: rot, color: c, role: Role::Annotation, panel: Some(pi), what: what.clone() };
+            let b = item.bbox();
+            if ink.iter().any(|i| i.0 > b[0] && i.0 < b[2] && i.1 > b[1] && i.1 < b[3]) {
+                diags.push(Diag::info("annotation_on_data", format!("{what} sits on top of plotted data")).panel(pi));
+            }
+            sc.items.push(Item::Text(item));
+        }
+    };
+    let path = |sc: &mut Scene, d: PathData, stroke: Option<Stroke>, fill: Option<Rgba>, clip| sc.items.push(Item::Path { d: d.d, stroke, fill, clip });
+    match a {
+        Annotation::Text { x, y, text, coords, anchor, color, font_size, rotate } => {
+            let q = p.at(*x, *y, *coords);
+            if *coords == Coords::Data {
+                off(diags, format!("text \"{text}\""), q);
+            }
+            texts(sc, text, q, anchor_of(anchor.as_deref())?, font_size.unwrap_or(st.fs), rotate.unwrap_or(0.0), col(color, Rgba::BLACK)?, diags);
+        }
+        Annotation::Arrow { x1: ax, y1: ay, x2, y2, text, coords, color, line_width } => {
+            let (t, h) = (p.at(*ax, *ay, *coords), p.at(*x2, *y2, *coords));
+            off(diags, "an arrow head".into(), h);
+            let c = col(color, Rgba::BLACK)?;
+            let w = line_width.unwrap_or(st.lw * 0.8);
+            let (dx, dy) = (h.0 - t.0, h.1 - t.1);
+            let len = dx.hypot(dy);
+            if !(len > 0.0 && len.is_finite()) {
+                return Err(NgError::new("spec", "an arrow needs two different, drawable points"));
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let hl = (0.7 * st.fs).min(len * 0.6);
+            let hw = hl * 0.35;
+            let (bx, by) = (h.0 - ux * hl, h.1 - uy * hl);
+            let mut l = PathData::new();
+            l.move_to(t.0, t.1).line_to(bx, by);
+            path(sc, l, Some(Stroke::solid(c, w)), None, None);
+            let mut hd = PathData::new();
+            hd.polygon(&[h, (bx - uy * hw, by + ux * hw), (bx + uy * hw, by - ux * hw)]);
+            path(sc, hd, None, Some(c), None);
+            if let Some(s) = text {
+                // Text sits on the far side of the tail.
+                let an = if ux.abs() > uy.abs() { (if ux > 0.0 { Anchor::End } else { Anchor::Start }, 0.5) } else { (Anchor::Middle, if uy > 0.0 { 1.0 } else { 0.0 }) };
+                let g = 0.3 * st.fs;
+                texts(sc, s, (t.0 - ux * g, t.1 - uy * g), an, st.fs, 0.0, c, diags);
+            }
+        }
+        Annotation::Hline { y, color, dash, line_width, .. } => {
+            let v = p.py(*y, false);
+            off(diags, format!("the line at y = {y}"), (x0, v));
+            let mut d = PathData::new();
+            d.move_to(x0, v).line_to(x1, v);
+            path(sc, d, Some(ref_stroke(color, dash, line_width, st, pal)?), None, clip);
+        }
+        Annotation::Vline { x, color, dash, line_width, .. } => {
+            let v = p.px(*x);
+            off(diags, format!("the line at x = {x}"), (v, y0));
+            let mut d = PathData::new();
+            d.move_to(v, y1).line_to(v, y0);
+            path(sc, d, Some(ref_stroke(color, dash, line_width, st, pal)?), None, clip);
+        }
+        Annotation::Hspan { y1: a, y2: b, color, opacity } => {
+            let mut d = PathData::new();
+            d.rect(x0, p.py(*a, false), x1, p.py(*b, false));
+            path(sc, d, None, Some(col(color, Rgba::rgb(0x99, 0x99, 0x99))?.with_alpha(opacity.unwrap_or(0.2))), clip);
+        }
+        Annotation::Vspan { x1: a, x2: b, color, opacity } => {
+            let mut d = PathData::new();
+            d.rect(p.px(*a), y0, p.px(*b), y1);
+            path(sc, d, None, Some(col(color, Rgba::rgb(0x99, 0x99, 0x99))?.with_alpha(opacity.unwrap_or(0.2))), clip);
+        }
+        Annotation::Line { x1: a, y1: b, x2, y2, coords, color, dash, line_width } => {
+            let (s, e) = (p.at(*a, *b, *coords), p.at(*x2, *y2, *coords));
+            let w = line_width.unwrap_or(st.lw * 0.8);
+            let mut d = PathData::new();
+            d.move_to(s.0, s.1).line_to(e.0, e.1);
+            path(sc, d, Some(Stroke { color: col(color, Rgba::BLACK)?, width: w, dash: dash_pattern(dash, w)?, round: false }), None, clip);
+        }
+        Annotation::Rect { x1: a, y1: b, x2, y2, coords, color, fill, opacity, line_width } => {
+            let (s, e) = (p.at(*a, *b, *coords), p.at(*x2, *y2, *coords));
+            let mut d = PathData::new();
+            d.rect(s.0, s.1, e.0, e.1);
+            let f = match fill {
+                Some(f) => Some(parse_color(f, pal)?.with_alpha(opacity.unwrap_or(0.3))),
+                None => None,
+            };
+            path(sc, d, Some(Stroke::solid(col(color, Rgba::BLACK)?, line_width.unwrap_or(st.lw * 0.8))), f, clip);
+        }
+    }
+    Ok(())
+}
+
+fn draw_frame(sc: &mut Scene, p: &Panel, pi: usize, st: &Style) {
+    let [x0, y0, x1, y1] = p.r;
+    let fs = st.fs;
+    let mut pd = PathData::new();
+    if st.open {
+        pd.move_to(x0, y0).line_to(x0, y1).line_to(x1, y1);
+        if p.y2.is_some() {
+            pd.line_to(x1, y0);
+        }
+    } else {
+        pd.rect(x0, y0, x1, y1);
+    }
+    let sgn = if st.tick_out { 1.0 } else { -1.0 };
+    let mut tk = |vals: &[f64], len: f64, a: &Ax, side: u8| {
+        for v in vals {
+            let f = a.frac(*v);
+            if !(-1e-6..=1.0 + 1e-6).contains(&f) {
+                continue;
+            }
+            let (x, y) = (x0 + f * (x1 - x0), y1 - f * (y1 - y0));
+            match side {
+                0 => pd.move_to(x, y1).line_to(x, y1 + sgn * len),
+                1 => pd.move_to(x, y0).line_to(x, y0 - sgn * len),
+                2 => pd.move_to(x0, y).line_to(x0 - sgn * len, y),
+                _ => pd.move_to(x1, y).line_to(x1 + sgn * len, y),
+            };
+        }
+    };
+    let mirror = st.mirror && !st.open && !st.tick_out;
+    for (a, sides) in [(&p.x, [Some(0), mirror.then_some(1)]), (&p.y, [Some(2), (mirror && p.y2.is_none()).then_some(3)])] {
+        for s in sides.into_iter().flatten() {
+            tk(&a.ticks.major, st.tl, a, s);
+            tk(&a.ticks.minor, st.tl * 0.55, a, s);
+        }
+    }
+    if let Some(a) = &p.y2 {
+        tk(&a.ticks.major, st.tl, a, 3);
+        tk(&a.ticks.minor, st.tl * 0.55, a, 3);
+    }
+    sc.items.push(Item::Path { d: pd.d, stroke: Some(Stroke::solid(Rgba::BLACK, st.aw)), fill: None, clip: None });
+
+    let out = if st.tick_out { st.tl } else { 0.0 };
+    let mut put = |x: f64, y: f64, runs: Vec<Run>, size: f64, anchor: Anchor, rotate: f64, role: Role, what: String| {
+        sc.items.push(Item::Text(TextItem { x, y, runs, size, anchor, rotate, color: Rgba::BLACK, role, panel: Some(pi), what }));
+    };
+    if p.x.show_labels {
+        for (v, r) in p.x.ticks.major.iter().zip(&p.x.runs) {
+            let x = p.px(*v);
+            let what = format!("x tick label \"{}\"", text::plain(r));
+            let y = y1 + out + 0.5 * fs;
+            match p.x.rot {
+                0.0 => put(x, y + 0.74 * fs, r.clone(), fs, Anchor::Middle, 0.0, Role::TickLabel, what),
+                90.0 => put(x + 0.3 * fs, y, r.clone(), fs, Anchor::End, 90.0, Role::TickLabel, what),
+                rot => put(x + 0.3 * fs, y + 0.4 * fs, r.clone(), fs, Anchor::End, rot, Role::TickLabel, what),
+            }
+        }
+        let ly = y1 + out + 0.5 * fs + x_label_height(&p.x, fs) + 0.45 * fs + 0.8 * st.label_fs;
+        put((x0 + x1) / 2.0, ly, p.x.label_runs(), st.label_fs, Anchor::Middle, 0.0, Role::AxisLabel, "x axis label".into());
+        if let Some(e) = p.x.ticks.exponent {
+            put(x1, ly, exponent_runs(e), fs, Anchor::End, 0.0, Role::Multiplier, "x axis factor".into());
+        }
+    }
+    for (a, right) in [(Some(&p.y), false), (p.y2.as_ref(), true)] {
+        let Some(a) = a.filter(|a| a.show_labels) else { continue };
+        let name = if right { "y2" } else { "y" };
+        let g = out + 0.45 * fs;
+        let mut wmax = 0.0f64;
+        for (v, r) in a.ticks.major.iter().zip(&a.runs) {
+            wmax = wmax.max(text::width(r, fs));
+            let y = y1 - a.frac(*v) * (y1 - y0) + 0.36 * fs;
+            let (x, an) = if right { (x1 + g, Anchor::Start) } else { (x0 - g, Anchor::End) };
+            put(x, y, r.clone(), fs, an, 0.0, Role::TickLabel, format!("{name} tick label \"{}\"", text::plain(r)));
+        }
+        let d = g + wmax + 0.55 * fs;
+        let (x, rot) = if right { (x1 + d, -90.0) } else { (x0 - d - 0.12 * fs, 90.0) };
+        put(x, (y0 + y1) / 2.0, a.label_runs(), st.label_fs, Anchor::Middle, rot, Role::AxisLabel, format!("{name} axis label"));
+        if let Some(e) = a.ticks.exponent {
+            let (x, an) = if right { (x1, Anchor::End) } else { (x0, Anchor::Start) };
+            put(x, y0 - 0.4 * fs, exponent_runs(e), fs, an, 0.0, Role::Multiplier, format!("{name} axis factor"));
+        }
+    }
+    if let Some(t) = &p.spec.title {
+        let up = p.m[2] - 0.95 * st.title_fs;
+        put((x0 + x1) / 2.0, y0 - up.max(0.4 * fs), text::parse_markup(t).0, st.title_fs, Anchor::Middle, 0.0, Role::Title, format!("panel title \"{t}\""));
+    }
+    if let Some(t) = &p.tag {
+        put((x0 - p.m[0]).max(0.3 * fs), y0 - p.m[2] + 0.95 * st.title_fs, text::bold(text::parse_markup(t).0), st.title_fs * 1.1, Anchor::Start, 0.0, Role::PanelTag, format!("panel tag \"{t}\""));
+    }
+}
+
+fn draw_legend(sc: &mut Scene, p: &Panel, pi: usize, d: &LegendDims, x: f64, y: f64) {
+    if p.legend.frame == Some(true) {
+        let g = 0.35 * d.fs;
+        let mut pd = PathData::new();
+        pd.rect(x - g, y - g, x + d.w + g, y + d.h + g);
+        let bg = sc.background_or_white();
+        sc.items.push(Item::Path { d: pd.d, stroke: Some(Stroke::solid(Rgba::BLACK, 0.5)), fill: Some(bg), clip: None });
+    }
+    let mut top = y;
+    let put = |sc: &mut Scene, x: f64, y: f64, runs: Vec<Run>| {
+        let what = format!("legend entry \"{}\"", text::plain(&runs));
+        sc.items.push(Item::Text(TextItem { x, y, runs, size: d.fs, anchor: Anchor::Start, rotate: 0.0, color: Rgba::BLACK, role: Role::Legend, panel: Some(pi), what }));
+    };
+    if let Some(t) = &p.legend.title {
+        put(sc, x, top + 0.95 * d.fs, text::bold(text::parse_markup(t).0));
+        top += d.line;
+    }
+    for (k, e) in p.entries.iter().enumerate() {
+        let (c, r) = (k / d.rows, k % d.rows);
+        debug_assert!(c < d.cols);
+        let ex = x + c as f64 * d.colw;
+        let mid = top + (r as f64 + 0.5) * d.line;
+        if let Some(f) = e.fill {
+            let mut pd = PathData::new();
+            pd.rect(ex, mid - 0.36 * d.fs, ex + d.handle, mid + 0.36 * d.fs);
+            sc.items.push(Item::Path { d: pd.d, stroke: None, fill: Some(f), clip: None });
+        }
+        if let Some(s) = &e.line {
+            let mut pd = PathData::new();
+            pd.move_to(ex, mid).line_to(ex + d.handle, mid);
+            sc.items.push(Item::Path { d: pd.d, stroke: Some(s.clone()), fill: None, clip: None });
+        }
+        if let Some((m, ms, fill, color)) = e.marker {
+            let mut pd = PathData::new();
+            m.add(&mut pd, ex + d.handle / 2.0, mid, ms);
+            sc.items.push(marker_item(pd.d, m, ms, fill, color));
+        }
+        put(sc, ex + d.handle + 0.5 * d.fs, mid + 0.36 * d.fs, e.runs.clone());
+    }
+}
+
+fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], diags: &mut Vec<Diag>) -> Result<Value> {
+    let [x0, y0, x1, y1] = p.r;
+    let mut pts = ink(p);
+    let is_span = |a: &Annotation| matches!(a, Annotation::Hspan { .. } | Annotation::Vspan { .. });
+    let ann = |sc: &mut Scene, diags: &mut Vec<Diag>, spans: bool, pts: &[(f64, f64)]| -> Result<()> {
+        for (i, a) in p.spec.annotations.iter().enumerate().filter(|(_, a)| is_span(a) == spans) {
+            draw_annotation(sc, p, a, pi, st, pal, pts, diags).map_err(|e| e.at(format!("annotations[{i}]")))?;
+        }
+        Ok(())
+    };
+    ann(sc, diags, true, &pts)?;
+    let mut g = PathData::new();
+    if p.x.spec.grid.unwrap_or(st.grid) {
+        p.x.ticks.major.iter().for_each(|v| {
+            g.move_to(p.px(*v), y0).line_to(p.px(*v), y1);
+        });
+    }
+    if p.y.spec.grid.unwrap_or(st.grid) {
+        p.y.ticks.major.iter().for_each(|v| {
+            g.move_to(x0, p.py(*v, false)).line_to(x1, p.py(*v, false));
+        });
+    }
+    sc.items.push(Item::Path { d: g.d, stroke: Some(Stroke::solid(Rgba::rgb(0xdd, 0xdd, 0xdd), st.aw * 0.7)), fill: None, clip: Some(pi) });
+    p.rs.iter().for_each(|s| draw_series(sc, p, s, pi));
+    p.rs.iter().for_each(|s| draw_fit(sc, p, s, pi));
+    draw_frame(sc, p, pi, st);
+    let before = sc.items.len();
+    ann(sc, diags, false, &pts)?;
+    // The legend also keeps clear of annotation text.
+    for it in &sc.items[before..] {
+        if let Item::Text(t) = it {
+            let b = t.bbox();
+            block(&mut pts, &BoxAt { name: "", x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1], hits: 0 });
+        }
+    }
+
+    for (name, a) in [("x", Some(&p.x)), ("y", Some(&p.y)), ("y2", p.y2.as_ref())] {
+        if a.is_some_and(|a| a.cats.is_none() && a.spec.tick_labels.is_none() && a.runs.windows(2).any(|w| w[0] == w[1])) {
+            diags.push(Diag::warn("repeated_tick_labels", format!("neighbouring {name} tick labels read the same; the range is too narrow for the number format, so subtract an offset or set `format`")).panel(pi));
+        }
+    }
+    let mut out = Map::new();
+    if let Some(d) = legend_dims(p, st) {
+        let pos;
+        if is_outside(&p.legend) {
+            draw_legend(sc, p, pi, &d, x1 + p.m[1] - d.w, y0);
+            pos = "outside-right";
+        } else {
+            let b = place(&p.r, d.w, d.h, inset(st), p.legend.position.as_deref(), &pts).map_err(|e| e.at("legend.position"))?;
+            if d.w > x1 - x0 || d.h > y1 - y0 {
+                diags.push(Diag::warn("legend_too_big", "the legend is larger than the plot area; shorten labels or use \"legend\": \"outside-right\" on a wider figure").panel(pi));
+            } else if b.hits > 0 {
+                diags.push(Diag::warn("legend_on_data", format!("the legend ({}) covers plotted data; raise the axis maximum, move it, or use \"outside-right\"", b.name)).panel(pi));
+            }
+            draw_legend(sc, p, pi, &d, b.x, b.y);
+            block(&mut pts, &b);
+            pos = b.name;
+        }
+        out.insert("legend".into(), json!({"position": pos, "entries": p.entries.iter().map(|e| text::plain(&e.runs)).collect::<Vec<_>>()}));
+    }
+    if let Some((w, h)) = fit_box(p, st) {
+        let b = place(&p.r, w, h, inset(st), None, &pts)?;
+        if b.hits > 0 {
+            diags.push(Diag::warn("fit_text_on_data", "the fit results written in the plot cover data or the legend; turn off `annotate` or enlarge the figure").panel(pi));
+        }
+        for (k, r) in p.fit_text.iter().enumerate() {
+            sc.items.push(Item::Text(TextItem { x: b.x, y: b.y + (k as f64 * 1.25 + 0.85) * st.fs, runs: r.clone(), size: st.fs, anchor: Anchor::Start, rotate: 0.0, color: Rgba::BLACK, role: Role::Annotation, panel: Some(pi), what: "fit results".into() }));
+        }
+    }
+
+    // Report
+    let mut series = Vec::new();
+    for (i, s) in p.rs.iter().enumerate() {
+        let mut o = Map::new();
+        o.insert("type".into(), serde_json::to_value(s.kind).unwrap());
+        if let Some(l) = &s.label {
+            o.insert("label".into(), json!(text::plain(&text::parse_markup(l).0)));
+        }
+        o.insert("points".into(), json!(s.x.len()));
+        o.insert("color".into(), json!(s.color.hex()));
+        for (k, v) in [("x_extent", &s.x), ("y_extent", &s.y)] {
+            if let (Some((a, b)), false) = (num::min_max(v), k == "x_extent" && s.cats.is_some()) {
+                o.insert(k.into(), json!([sig(a, 6), sig(b, 6)]));
+            }
+        }
+        let hidden = s.x.iter().zip(&s.y).filter(|(x, y)| x.is_finite() && y.is_finite() && !(p.x.contains(**x) && p.yax(s.y2).contains(**y))).count();
+        if hidden > 0 {
+            o.insert("points_outside_axes".into(), json!(hidden));
+            if hidden == s.x.len() {
+                diags.push(Diag::warn("series_not_visible", format!("series {i} lies entirely outside the axis limits")).panel(pi));
+            }
+        }
+        if s.y2 {
+            o.insert("axis".into(), json!("y2"));
+        }
+        if let Some(h) = &s.hist {
+            o.insert("histogram".into(), h.clone());
+        }
+        if !s.notes.is_empty() {
+            o.insert("notes".into(), json!(s.notes));
+        }
+        if let Some(f) = &s.fit {
+            o.insert("fit".into(), serde_json::to_value(&f.report).unwrap());
+        }
+        series.push(Value::Object(o));
+    }
+    if let Some(t) = &p.tag {
+        out.insert("tag".into(), json!(t));
+    }
+    out.insert("x".into(), p.x.json());
+    out.insert("y".into(), p.y.json());
+    if let Some(a) = &p.y2 {
+        out.insert("y2".into(), a.json());
+    }
+    out.insert("series".into(), json!(series));
+    Ok(Value::Object(out))
+}

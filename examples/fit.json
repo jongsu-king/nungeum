@@ -1,0 +1,5 @@
+{
+  "data": "spectrum.csv",
+  "model": "2 gaussian + linear",
+  "output": "out/fit.png"
+}
