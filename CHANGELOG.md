@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-22
 
 - Fixed: a column made by a step (`"as"`) could not be named as `x`, `y` or `z` of a series, nor as `x` of a fit.
 - Fixed: values on contour lines could be crossed by a neighbouring line, which made a minus sign look like part of the line. A value is now written only where no other line passes, and the report says which lines have none.
