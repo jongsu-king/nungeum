@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-22
 
 - Reads spreadsheets: `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`. The table is found among titles, settings and summary rows; `sheet` and `range` choose it by hand.
 - `inspect` takes `--sheet` and `--range`.
