@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-22
 
 - Heat maps: series type `heatmap` with a color bar, from a table of points, a table whose column names are positions, or a matrix. Linear and log color scales, five color maps, values written into cells.
 - A table whose column names are numbers (`T, 100, 200, 300`) is read with those names, also when the corner is empty.
