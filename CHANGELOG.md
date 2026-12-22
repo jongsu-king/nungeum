@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-22
 
 - New command `values`: y at given x, every x where y reaches a value (0 on a J–V curve gives the open-circuit voltage), and the highest and lowest point.
 - New step `group`: mean, standard deviation, standard error and number of rows for each value of a column.
