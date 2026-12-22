@@ -224,7 +224,7 @@ nungeum inspect examples/jv.xlsx --sheet JV
 ```
 
 - `contour`는 히트맵과 같은 데이터, `z` 눈금, `colormap`을 쓴다. `heatmap`에 `levels`를 주면 칸 위에 등고선을 겹친다.
-- `levels`는 대략의 선 개수(기본 8)나 값 목록이다. `level_labels`는 선 위에 값을 적는다.
+- `levels`는 대략의 선 개수(기본 8)나 값 목록이다. `level_labels`는 다른 선이 지나지 않는 자리에 값을 적는다.
 - 선 모양은 `color`, `line_width`, `dash`로 정한다. `line_width: 0`이면 띠만, `"fill": "none"`이면 선만 남는다. `color`가 없으면 선마다 검정과 흰색 중 잘 보이는 쪽을 쓴다.
 - 격자를 이루지 않는 점은 삼각형(들로네)으로 이어 선형 보간하고, 점들 바깥은 그리지 않는다. 격자의 빈 자리는 `interpolate`가 `true`일 때만 채운다.
 - 보고에는 값마다 선이 몇 개인지, 그중 닫힌 선이 몇 개인지 적는다.
@@ -428,7 +428,9 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 }
 ```
 
-식 안에서 공백이나 기호가 있는 열 이름은 백틱으로 감싼다.
+식 안에서 공백이나 기호가 있는 열 이름은 백틱으로 감싼다. 조건에는 `&&`, `||`, `!`나 `and`, `or`, `not`을 쓰고, `-20 < V < 20`처럼 이어 쓸 수도 있다.
+
+단계가 만든 열은 다른 열처럼 `x`, `y`, `z`로 쓸 수 있다.
 
 ## 보고와 오류
 
@@ -438,7 +440,7 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 |---|---|
 | 글자 | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
 | 범례와 주석 | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
-| 데이터 | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `nothing_to_draw`, `empty_series`, `empty_panel` |
+| 데이터 | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `level_not_reached`, `no_room_for_labels`, `nothing_to_draw`, `empty_series`, `empty_panel` |
 | 모양 | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
 | 피팅 | `fit_warning` |
 
@@ -455,7 +457,7 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 ## 정확도
 
-**SciPy와 비교.** 합성 데이터로 피팅 6건(직선 위 가우시안 두 개, 상대·절대 오차를 쓴 가중 지수 감쇠, 유사 포크트, 로지스틱, 사인)을 `scipy.optimize.curve_fit`과 비교했다. 매개변수 차이는 표준오차의 1e-6배 이내, 표준오차 차이는 0.03% 이내였다.
+**SciPy와 비교.** 합성 데이터로 피팅 6건(직선 위 가우시안 두 개, 상대·절대 오차를 쓴 가중 지수 감쇠, 유사 포크트, 로지스틱, 사인)을 `scipy.optimize.curve_fit`과 비교했다. 매개변수 차이는 표준오차의 1e-6배 이내, 표준오차 차이는 0.03% 이내였다. 로렌츠, 이중 지수, 늘어진 지수, 거듭제곱, 힐 모형도 무작위 곡선 40개씩 모두 200건이 같은 최솟값에 도달했고, 표준오차 차이는 0.05% 이내였다.
 
 **전역 피팅과 SciPy 비교.** 합성 데이터 6건(데이터 2~6개)이 `scipy.optimize.least_squares`와 맞았다. 매개변수 차이는 표준오차의 1e-5배 이내, 표준오차 차이는 0.04% 이내였다. 공유가 옳은 경우를 400번 모의했을 때 `p`가 0.05보다 작은 비율은 5%였다.
 
@@ -465,7 +467,8 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 - 엑셀 파일 36개(측정값, 수업 자료, 장비 목록): 숫자 셀 270만 개가 openpyxl로 읽은 값과 같았다. 어느 행까지 표로 볼지는 판단이므로 `range`를 확인한다.
 - 태양전지 J-V 스캔 4개: 단락 전류, 개방 전압, 최대 전력이 장비가 파일에 적은 값과 0.2% 안에서 맞았다.
-- XRD 스캔 4개: 다른 분석 프로그램이 찾은 피크 50개 중 43개를 기본 문턱값으로 0.05° 안에서 찾았다. 나머지는 대부분 약한 피크다.
+- XRD 스캔 4개: 다른 분석 프로그램이 찾은 피크 50개 중 43개를 기본 문턱값으로 0.05° 안에서 찾았다. 나머지는 대부분 약한 피크다. 가장 강한 피크를 네 스캔에서 함께 맞춘 전역 피팅은 SciPy와 같은 최솟값에 도달했다.
+- 해양 수심별 수온 11,574개를 격자로 평균한 히트맵: 칸의 개수와 가장 차가운 칸, 가장 따뜻한 칸이 pandas 계산과 같았다.
 - 발광 스펙트럼, 온도 기록, 프랑크-헤르츠, NMR 스펙트럼은 읽고 그리는 것까지 확인했다. 비교할 기준값은 없었다.
 
 아직 초기 버전이다. 중요한 결과는 다른 프로그램으로도 확인한다.

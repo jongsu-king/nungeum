@@ -262,10 +262,24 @@ fn require_increasing(name: &str, v: &[f64], op: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether one of the steps makes a column with this name, so that it can be
+/// named as x or y although the data do not have it.
+pub fn makes(steps: &[Step], name: &str) -> bool {
+    steps.iter().any(|s| match s {
+        Step::Compute { as_, .. } => as_ == name,
+        Step::Baseline { as_, baseline_as, .. } => as_.as_deref() == Some(name) || baseline_as.as_deref() == Some(name),
+        Step::Scale { as_, .. } | Step::Smooth { as_, .. } | Step::Derivative { as_, .. } | Step::Integrate { as_, .. } | Step::Normalize { as_, .. } => as_.as_deref() == Some(name),
+        Step::Crop { .. } | Step::Filter { .. } | Step::Interpolate { .. } | Step::Sort { .. } | Step::DropMissing { .. } => false,
+    })
+}
+
 /// Apply steps in order. Returns notes about what the steps did.
 pub fn apply_steps(t: &mut Table, steps: &[Step], ctx: &Ctx) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     for (i, s) in steps.iter().enumerate() {
+        // Until a step has made the y column, the steps before it work on the only other one.
+        let waiting = ctx.y.as_ref().is_some_and(|y| t.col(y).is_err() && makes(&steps[i..], y));
+        let ctx = &Ctx { x: ctx.x.clone(), y: ctx.y.clone().filter(|_| !waiting) };
         apply_step(t, s, ctx, &mut notes).map_err(|e| e.at(format!("step {} ({})", i + 1, step_name(s))))?;
     }
     Ok(notes)

@@ -222,7 +222,7 @@ The values can come in three forms:
 ```
 
 - `contour` takes the same data, `z` scale and `colormap` as a heat map. `levels` on a `heatmap` draws contour lines over its cells.
-- `levels` is about how many lines (default 8), or a list of values. `level_labels` writes the values on the lines.
+- `levels` is about how many lines (default 8), or a list of values. `level_labels` writes the values on the lines, where no other line is in the way.
 - `color`, `line_width` and `dash` set the lines; `line_width: 0` leaves only the bands, and `"fill": "none"` only the lines. Without `color`, each line is black or white, whichever shows better.
 - Points that do not form a grid are joined to triangles (Delaunay) with linear interpolation, and nothing is drawn outside them. On a grid, a gap stays blank unless `interpolate` is `true`.
 - The report lists each level with its number of lines and how many of them are closed.
@@ -426,7 +426,9 @@ Used as `transform` in a series and as `steps` in `fit`, `peaks`, `integrate` an
 }
 ```
 
-Put column names with spaces or symbols in backticks inside a formula.
+Put column names with spaces or symbols in backticks inside a formula. Conditions can use `&&`, `||`, `!` or `and`, `or`, `not`, and chains such as `-20 < V < 20`.
+
+A column made by a step can be used as `x`, `y` or `z` like any other.
 
 ## Reports and errors
 
@@ -436,7 +438,7 @@ Put column names with spaces or symbols in backticks inside a formula.
 |---|---|
 | Text | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
 | Legend and notes | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
-| Data | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `nothing_to_draw`, `empty_series`, `empty_panel` |
+| Data | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `level_not_reached`, `no_room_for_labels`, `nothing_to_draw`, `empty_series`, `empty_panel` |
 | Look | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
 | Fit | `fit_warning` |
 
@@ -453,7 +455,7 @@ Exit status: 0 done, 1 failed, 2 bad request.
 
 ## Accuracy
 
-**Against SciPy.** Six fits (two Gaussians on a line, weighted exponential with relative and with absolute errors, pseudo-Voigt, logistic, sine) were compared with `scipy.optimize.curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%.
+**Against SciPy.** Six fits (two Gaussians on a line, weighted exponential with relative and with absolute errors, pseudo-Voigt, logistic, sine) were compared with `scipy.optimize.curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%. Another 200 fits (Lorentzian, biexponential, stretched exponential, power law, Hill; 40 random curves each) reached the same minimum, with standard errors within 0.05%.
 
 **Global fits against SciPy.** Six synthetic cases (2 to 6 datasets) agreed with `scipy.optimize.least_squares`: parameters within 1e-5 standard errors, standard errors within 0.04%. In 400 simulated cases where sharing was correct, `p` fell below 0.05 in 5% of them.
 
@@ -463,7 +465,8 @@ Exit status: 0 done, 1 failed, 2 bad request.
 
 - 36 workbooks (measurements, course data, equipment lists): 2.7 million numeric cells were identical to those read by openpyxl. Which rows belong to the table is a judgement, so check `range`.
 - Four solar-cell J-V scans: short-circuit current, open-circuit voltage and maximum power agreed with the values written by the instrument to within 0.2%.
-- Four X-ray diffraction scans: 43 of 50 peaks found by a separate analysis program were matched to within 0.05° with the default threshold. Weak peaks account for most of the rest.
+- Four X-ray diffraction scans: 43 of 50 peaks found by a separate analysis program were matched to within 0.05° with the default threshold. Weak peaks account for most of the rest. Global fits of the strongest peak in all four scans reached the same minimum as SciPy.
+- 11,574 temperatures from ocean depth profiles, averaged onto a grid for a heat map: the number of cells and the coldest and warmest cell agreed with pandas.
 - Emission spectra, a temperature log, a Franck-Hertz sweep and an NMR spectrum were read and drawn, without reference values to compare.
 
 This is an early release. Check important results with a second program.

@@ -1,5 +1,7 @@
 {
   "data": "spectrum.csv",
   "model": "2 gaussian + linear",
+  "range": [13, 16],
+  "params": {"gaussian1_center": {"init": 14.1, "min": 14, "max": 14.2}},
   "output": "out/fit.png"
 }

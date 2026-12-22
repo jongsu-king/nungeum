@@ -1254,9 +1254,13 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
     let size = 0.9 * st.fs;
     let r = p.r;
     let mut taken: Vec<[f64; 4]> = Vec::new();
-    let mut missing = Vec::new();
-    for v in &m.levels {
-        let lines = mesh.lines(on(*v));
+    let (mut missing, mut unlabeled) = (Vec::new(), Vec::new());
+    let all: Vec<_> = m.levels.iter().map(|v| mesh.lines(on(*v))).collect();
+    let crowd = contour::Crowd::new(all.iter().flatten());
+    let mut id = 0;
+    for (v, lines) in m.levels.iter().zip(&all) {
+        let first = id;
+        id += lines.len();
         let closed = lines.iter().filter(|l| contour::is_closed(l)).count();
         out.lines.push(json!({"level": sig(*v, 6), "lines": lines.len(), "closed": closed}));
         if lines.is_empty() {
@@ -1274,17 +1278,21 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
                 if i == 0 { d.move_to(*x, *y) } else { d.line_to(*x, *y) };
             });
         };
-        for line in &lines {
-            let s = contour::arc(line);
+        // A minus sign must not look like part of the line.
+        let gap = if text::plain(&runs).starts_with(['−', '-']) { 0.45 } else { 0.25 };
+        let before = taken.len();
+        for (k, line) in lines.iter().enumerate() {
+            let k_line = first + k;
+            let s = crowd.arc(k_line);
             let len = s[s.len() - 1];
-            let half = 0.5 * tw + 0.25 * size;
+            let half = 0.5 * tw + gap * size;
             // The straightest free stretch inside the axes; near the middle of the line if equal.
             let mut best: Option<(f64, f64, TextItem)> = None;
             if c.labels && len > 5.0 * half {
                 let n = ((len / 3.0) as usize).clamp(8, 200);
                 for k in 0..=n {
                     let at = half + (len - 2.0 * half) * k as f64 / n as f64;
-                    let (a, b, mid) = (contour::point_at(line, &s, at - half), contour::point_at(line, &s, at + half), contour::point_at(line, &s, at));
+                    let (a, b, mid) = (contour::point_at(line, s, at - half), contour::point_at(line, s, at + half), contour::point_at(line, s, at));
                     let straight = (b.0 - a.0).hypot(b.1 - a.1) / (2.0 * half);
                     if straight < 0.93 {
                         continue;
@@ -1300,6 +1308,10 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
                     if q[0] < r[0] + 2.0 || q[2] > r[2] - 2.0 || q[1] < r[1] + 2.0 || q[3] > r[3] - 2.0 || taken.iter().any(|o| q[0] < o[2] + 3.0 && q[2] > o[0] - 3.0 && q[1] < o[3] + 3.0 && q[3] > o[1] - 3.0) {
                         continue;
                     }
+                    let part = (at - half, at + half);
+                    if !crowd.free(&contour::Spot { mid, angle: t, half: (0.5 * tw + 0.1 * size, 0.5 * size), line: k_line, part }) {
+                        continue;
+                    }
                     let score = straight - 0.04 * (at / len - 0.5).abs() - 0.03 * t.abs();
                     if best.as_ref().is_none_or(|b| score > b.0) {
                         best = Some((score, at, item));
@@ -1308,7 +1320,7 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
             }
             match best {
                 Some((_, at, item)) => {
-                    let (before, after) = (contour::piece(line, &s, 0.0, at - half), contour::piece(line, &s, at + half, len));
+                    let (before, after) = (contour::piece(line, s, 0.0, at - half), contour::piece(line, s, at + half, len));
                     if contour::is_closed(line) {
                         draw(&after.into_iter().chain(before.into_iter().skip(1)).collect::<Vec<_>>());
                     } else {
@@ -1320,6 +1332,9 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
                 }
                 None => draw(line),
             }
+        }
+        if c.labels && taken.len() == before && !lines.is_empty() {
+            unlabeled.push(sig(*v, 6).to_string());
         }
         if !d.is_empty() {
             sc.items.push(Item::Path { d: d.d, stroke: Some(Stroke { color, width, dash: c.dash.clone(), round: c.dash.is_empty() }), fill: None, clip: Some(pi) });
@@ -1337,6 +1352,8 @@ fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &S
     }
     if c.labels && taken.is_empty() && !m.levels.is_empty() {
         diags.push(Diag::warn("no_room_for_labels", "no contour line is long and straight enough to carry its value; enlarge the figure or use fewer `levels`").panel(pi));
+    } else if !unlabeled.is_empty() {
+        diags.push(Diag::info("no_room_for_labels", format!("no free place for the value on the contour line(s) at {}; the color bar shows them", unlabeled.join(", "))).panel(pi));
     }
     out
 }

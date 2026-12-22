@@ -344,3 +344,37 @@ fn contour_mistakes_are_explained() {
     assert_eq!(at("heatmap", json!({"interpolate": 5})).as_deref(), Some("series[0].interpolate"));
     assert_eq!(at("line", json!({})).as_deref(), Some("series[0].z"));
 }
+
+#[test]
+fn columns_made_by_steps_can_be_named() {
+    let data = json!({"columns": {"T": [101, 99, 151, 149], "t": [1, 2, 1, 2], "v": [5, 6, 7, 8], "w": [1, 2, 3, 4]}});
+    let round = json!([{"op": "compute", "expr": "round(T/50)*50", "as": "Temp", "unit": "°C"}, {"op": "compute", "expr": "v*2", "as": "v2"}]);
+    // A map needs the rounded column to be a grid.
+    let r = ok("plot", json!({"data": data, "z": "z", "series": [{"type": "heatmap", "x": "Temp", "y": "t", "z": "v2", "transform": round}]}));
+    let s = &r["panels"][0]["series"][0];
+    assert_eq!((&s["grid"], &s["highest"]), (&json!([2, 2]), &json!({"x": 150.0, "y": 2.0, "z": 16.0})));
+    assert_eq!(r["panels"][0]["x"]["label"], "Temp (°C)");
+    let r = ok("plot", json!({"data": data, "series": [{"type": "scatter", "x": "Temp", "y": "v2", "transform": round}]}));
+    assert_eq!((&r["panels"][0]["x"]["label"], &r["panels"][0]["series"][0]["points"]), (&json!("Temp (°C)"), &json!(4)));
+
+    // Later steps work on the new columns.
+    let r = ok("integrate", json!({"data": {"columns": {"a": [0, 1, 2, 3], "b": [1, 1, 1, 1]}}, "x": "a10", "y": "b2", "steps": [
+        {"op": "compute", "expr": "a*10", "as": "a10"}, {"op": "compute", "expr": "b+1", "as": "b2"}, {"op": "crop", "min": 10}, {"op": "scale", "factor": 3}]}));
+    assert!(r.to_string().contains("120.0"), "{r}");
+    // A name nobody makes is still an error, at its place.
+    let e = err("plot", json!({"data": data, "series": [{"type": "scatter", "x": "Tmp", "y": "v2", "transform": round}]}));
+    assert_eq!((e.code, e.at.as_deref()), ("column_not_found", Some("series[0].x")));
+    assert_eq!(err("fit", json!({"data": data, "x": "T", "y": "vv", "model": "linear"})).at.as_deref(), Some("y"));
+}
+
+#[test]
+fn contour_labels_stay_clear_of_other_lines() {
+    // A steep step: the lines run a fraction of a point apart, except for the one at 10.
+    let z: Vec<Vec<f64>> = (0..20).map(|j| (0..20).map(|_| if j < 10 { j as f64 * 0.1 } else { 9.0 + (j - 10) as f64 * 0.2 }).collect()).collect();
+    let g: Vec<f64> = (0..20).map(|i| i as f64).collect();
+    let r = ok("plot", json!({"x": "x", "y": "y", "z": "z", "series": [{"type": "contour", "x": g, "y": g, "z": z, "levels": [4, 4.2, 4.4, 10], "level_labels": true}]}));
+    let d = &r["diagnostics"][0];
+    assert_eq!((&d["code"], &d["level"], r["diagnostics"].as_array().unwrap().len()), (&json!("no_room_for_labels"), &json!("info"), 1), "{r}");
+    assert!(d["message"].as_str().unwrap().contains("at 4, 4.2, 4.4;"), "{d}");
+    assert_eq!(r["ok"], true);
+}

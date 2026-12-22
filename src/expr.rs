@@ -1,5 +1,6 @@
 //! A small expression language for computed columns, row filters and custom
 //! fit models: `A*exp(-x/tau) + y0`, `` `J (mA/cm2)` * V ``, `x > 1 && x < 2`.
+//! `and`, `or`, `not` and chains such as `1 < x < 2` mean what they do in Python.
 //!
 //! Names are bound to slots when the expression is compiled, so evaluating it
 //! for every row of a column (or every iteration of a fit) does no lookups.
@@ -159,7 +160,16 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>> {
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            out.push((Tok::Ident(chars[start..i].iter().collect()), start));
+            let word: String = chars[start..i].iter().collect();
+            out.push((
+                match word.as_str() {
+                    "and" => Tok::Sym("&&"),
+                    "or" => Tok::Sym("||"),
+                    "not" => Tok::Sym("not"),
+                    _ => Tok::Ident(word),
+                },
+                start,
+            ));
         } else if c == '`' {
             i += 1;
             let s = i;
@@ -250,29 +260,37 @@ impl<'a> Parser<'a> {
         Ok(l)
     }
     fn and(&mut self) -> Result<Node> {
-        let mut l = self.cmp()?;
+        let mut l = self.not()?;
         while self.eat("&&") {
-            let r = self.cmp()?;
+            let r = self.not()?;
             l = Node::Bin(Op::And, Box::new(l), Box::new(r));
         }
         Ok(l)
     }
-    fn cmp(&mut self) -> Result<Node> {
-        let l = self.add()?;
-        for (s, op) in [
-            ("<=", Op::Le),
-            (">=", Op::Ge),
-            ("==", Op::Eq),
-            ("!=", Op::Ne),
-            ("<", Op::Lt),
-            (">", Op::Gt),
-        ] {
-            if self.eat(s) {
-                let r = self.add()?;
-                return Ok(Node::Bin(op, Box::new(l), Box::new(r)));
-            }
+    /// The word `not` covers the whole comparison after it; `!` only the next value.
+    fn not(&mut self) -> Result<Node> {
+        if self.eat("not") {
+            return Ok(Node::Not(Box::new(self.not()?)));
         }
-        Ok(l)
+        self.cmp()
+    }
+    fn cmp(&mut self) -> Result<Node> {
+        let mut l = self.add()?;
+        let mut all: Option<Node> = None;
+        while let Some(op) = self.comparison() {
+            let r = self.add()?;
+            let one = Node::Bin(op, Box::new(l), Box::new(r.clone()));
+            all = Some(match all {
+                Some(a) => Node::Bin(Op::And, Box::new(a), Box::new(one)),
+                None => one,
+            });
+            l = r;
+        }
+        Ok(all.unwrap_or(l))
+    }
+    fn comparison(&mut self) -> Option<Op> {
+        let ops = [("<=", Op::Le), (">=", Op::Ge), ("==", Op::Eq), ("!=", Op::Ne), ("<", Op::Lt), (">", Op::Gt)];
+        ops.into_iter().find(|(s, _)| self.eat(s)).map(|(_, op)| op)
     }
     fn add(&mut self) -> Result<Node> {
         let mut l = self.mul()?;
@@ -559,6 +577,23 @@ mod tests {
         assert_eq!(ev("(1+2)*3", &[], &[]), 9.0);
         assert_eq!(ev("2**3", &[], &[]), 8.0);
         assert_eq!(ev("1e3 + 2.5E-1", &[], &[]), 1000.25);
+    }
+
+    #[test]
+    fn words_and_chains() {
+        let f = |src: &str, x: f64| ev(src, &["x", "nord", "or"], &[x, 7.0, 9.0]);
+        for x in [-3.0, -2.0, 0.0, 2.0, 3.0] {
+            assert_eq!(f("x > -2 and x <= 2", x), f("x > -2 && x <= 2", x));
+            assert_eq!(f("-2 < x <= 2", x), f("x > -2 && x <= 2", x));
+            assert_eq!(f("x < -2 or x > 2", x), f("x < -2 || x > 2", x));
+            assert_eq!(f("not x > 0", x), f("x <= 0", x));
+            assert_eq!(f("not x > 0 and x > -3", x), f("x <= 0 && x > -3", x));
+            assert_eq!(f("not (x > 0 or x < -2)", x), f("x <= 0 && x >= -2", x));
+        }
+        // Longer words are names, and backticks make any word a name.
+        assert_eq!((f("nord", 0.0), f("`or` + 1", 0.0)), (7.0, 10.0));
+        assert!(Expr::compile("x and", &["x".to_string()]).is_err());
+        assert_eq!(Expr::free_names("a < x and x < b").unwrap(), ["a", "x", "b"]);
     }
 
     #[test]

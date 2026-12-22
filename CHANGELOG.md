@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a column made by a step (`"as"`) could not be named as `x`, `y` or `z` of a series, nor as `x` of a fit.
+- Fixed: values on contour lines could be crossed by a neighbouring line, which made a minus sign look like part of the line. A value is now written only where no other line passes, and the report says which lines have none.
+- The figure of a fit with a `range` shows that range instead of all data.
+- Conditions accept `and`, `or`, `not` and chains such as `-20 < V < 20`.
+
 ## 0.4.0 - 2026-12-22
 
 - Contours: series type `contour`, filled or as lines, with values on the lines; `levels` draws contour lines over a `heatmap`.

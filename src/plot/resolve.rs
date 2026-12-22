@@ -10,7 +10,7 @@ use crate::error::{NgError, Result, choices_hint};
 use crate::expr::Expr;
 use crate::fit::{self, FitReport, FitSpec};
 use crate::num;
-use crate::ops;
+use crate::ops::{self, Step};
 use crate::table::{ColData, Column, DataSpec, Table, sig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -312,14 +312,16 @@ pub(super) fn values_to_column(name: &str, v: &[Value], at: &str) -> Result<Colu
 }
 
 /// Make `r` a column of the working table and return its name.
-pub(super) fn bind(wt: &mut Table, r: &ColRef, role: &str, had_data: bool) -> Result<String> {
+/// The name of the column a reference stands for; inline values are added to the
+/// table. A column that one of the `steps` makes does not have to exist yet.
+pub(super) fn bind(wt: &mut Table, r: &ColRef, role: &str, had_data: bool, steps: &[Step]) -> Result<String> {
     match r {
         ColRef::Name(n) => {
             if !had_data {
                 return Err(NgError::new("spec", format!("`{role}` names the column '{n}' but the series has no dataset"))
                     .hint("add `data` to the figure, or give the values inline as an array"));
             }
-            Ok(wt.col(n)?.name.clone())
+            if ops::makes(steps, n) { Ok(n.clone()) } else { Ok(wt.col(n)?.name.clone()) }
         }
         ColRef::Inline(v) => {
             let rows = wt.n_rows();
@@ -500,10 +502,10 @@ pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, sl
     let mut xname: Option<String> = None;
     let mut yname: Option<String> = None;
     if let Some(x) = &ss.x {
-        xname = Some(bind(&mut wt, x, "x", had_data).map_err(|e| e.at("x"))?);
+        xname = Some(bind(&mut wt, x, "x", had_data, &ss.transform).map_err(|e| e.at("x"))?);
     }
     if let Some(y) = &ss.y {
-        yname = Some(bind(&mut wt, y, "y", had_data).map_err(|e| e.at("y"))?);
+        yname = Some(bind(&mut wt, y, "y", had_data, &ss.transform).map_err(|e| e.at("y"))?);
     }
     if ss.kind == SeriesKind::Histogram {
         // One column of values; either `x` or `y` names it.
@@ -589,7 +591,7 @@ pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, sl
     let mut extra: Vec<(&str, Option<String>)> = Vec::new();
     for (role, r) in [("yerr", &ss.yerr), ("xerr", &ss.xerr), ("ymin", &ss.ymin), ("ymax", &ss.ymax)] {
         extra.push((role, match r {
-            Some(r) => Some(bind(&mut wt, r, role, had_data).map_err(|e| e.at(role))?),
+            Some(r) => Some(bind(&mut wt, r, role, had_data, &ss.transform).map_err(|e| e.at(role))?),
             None => None,
         }));
     }

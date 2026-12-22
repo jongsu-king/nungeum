@@ -290,12 +290,101 @@ pub fn piece(line: &[P], s: &[f64], a: f64, b: f64) -> Vec<P> {
     out
 }
 
+/// All lines of a figure, to ask whether a place for a label is free.
+pub struct Crowd<'a> {
+    lines: Vec<(&'a [P], Vec<f64>)>,
+    cells: std::collections::HashMap<(i32, i32), Vec<(usize, usize)>>,
+}
+
+/// Side of the squares in which `Crowd` sorts the pieces of the lines.
+const CELL: f64 = 12.0;
+
+/// A label on a line: its middle, its direction, half its size, the number of
+/// its line and the part of that line it replaces.
+pub struct Spot {
+    pub mid: P,
+    pub angle: f64,
+    pub half: P,
+    pub line: usize,
+    pub part: (f64, f64),
+}
+
+impl<'a> Crowd<'a> {
+    pub fn new(lines: impl Iterator<Item = &'a Vec<P>>) -> Crowd<'a> {
+        let lines: Vec<(&[P], Vec<f64>)> = lines.map(|l| (l.as_slice(), arc(l))).collect();
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<(usize, usize)>> = Default::default();
+        for (i, (l, _)) in lines.iter().enumerate() {
+            for (k, w) in l.windows(2).enumerate() {
+                for c in Self::cover(w[0].0.min(w[1].0), w[0].1.min(w[1].1), w[0].0.max(w[1].0), w[0].1.max(w[1].1)) {
+                    cells.entry(c).or_default().push((i, k));
+                }
+            }
+        }
+        Crowd { lines, cells }
+    }
+
+    fn cover(x0: f64, y0: f64, x1: f64, y1: f64) -> impl Iterator<Item = (i32, i32)> {
+        let c = |v: f64| (v / CELL).floor() as i32;
+        let (a, b) = (c(y0), c(y1));
+        (c(x0)..=c(x1)).flat_map(move |i| (a..=b).map(move |j| (i, j)))
+    }
+
+    pub fn arc(&self, line: usize) -> &[f64] {
+        &self.lines[line].1
+    }
+
+    /// Whether no line passes through the label, apart from the part it replaces.
+    pub fn free(&self, q: &Spot) -> bool {
+        let (sin, cos) = q.angle.sin_cos();
+        let (w, h) = q.half;
+        let (rx, ry) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
+        let turn = |p: P| { let (x, y) = (p.0 - q.mid.0, p.1 - q.mid.1); (x * cos + y * sin, y * cos - x * sin) };
+        Self::cover(q.mid.0 - rx, q.mid.1 - ry, q.mid.0 + rx, q.mid.1 + ry).all(|c| {
+            self.cells.get(&c).is_none_or(|v| v.iter().all(|&(i, k)| {
+                let (l, s) = &self.lines[i];
+                (i == q.line && s[k + 1] >= q.part.0 && s[k] <= q.part.1) || !crosses(turn(l[k]), turn(l[k + 1]), w, h)
+            }))
+        })
+    }
+}
+
+/// Whether the piece from `a` to `b` touches the box |x| ≤ w, |y| ≤ h.
+fn crosses(a: P, b: P, w: f64, h: f64) -> bool {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, d, m) in [(a.0, b.0 - a.0, w), (a.1, b.1 - a.1, h)] {
+        if d == 0.0 {
+            if p.abs() > m {
+                return false;
+            }
+        } else {
+            let (u, v) = ((-m - p) / d, (m - p) / d);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+    }
+    t0 <= t1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn area(d: &[Vec<P>]) -> f64 {
         d.iter().map(|p| (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1) % p.len()]); a.0 * b.1 - b.0 * a.1 }).sum::<f64>() / 2.0).sum()
+    }
+
+    #[test]
+    fn labels_need_free_places() {
+        let (a, b) = (vec![(0.0, 0.0), (50.0, 0.0), (100.0, 0.0)], vec![(0.0, 4.0), (40.0, 4.0), (60.0, 40.0), (100.0, 40.0)]);
+        let all = [a, b];
+        let crowd = Crowd::new(all.iter());
+        let at = |x: f64, angle: f64| crowd.free(&Spot { mid: (x, 0.0), angle, half: (8.0, 5.0), line: 0, part: (x - 9.0, x + 9.0) });
+        assert!(!at(20.0, 0.0) && !at(45.0, 0.0) && at(75.0, 0.0));
+        // Turned upright, the label reaches the line that was 4 above it.
+        assert!(!at(47.0, std::f64::consts::FRAC_PI_2));
+        // Another line counts even where it lies exactly on this one.
+        assert!(!crowd.free(&Spot { mid: (75.0, 0.0), angle: 0.0, half: (8.0, 5.0), line: 1, part: (0.0, 200.0) }));
+        assert!(crosses((-20.0, -20.0), (20.0, 20.0), 1.0, 1.0) && !crosses((-20.0, 0.0), (0.0, 20.0), 5.0, 5.0));
     }
 
     #[test]

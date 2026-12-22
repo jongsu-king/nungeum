@@ -58,7 +58,7 @@ Several panels:
 ## Data steps (`transform` in a series, `steps` in fit, peaks, integrate and transform)
 
 crop {min, max} · filter {expr} · compute {expr, as, unit} · scale {factor, offset} · smooth {method: savgol|moving_average|median, window, order} · derivative {order} · integrate · normalize {method: max|minmax|area|sum|at} · baseline {method: als|polynomial|linear|constant, lambda, p, order, regions} · interpolate {n | step} · sort · drop_missing
-Expressions use column names; put names with spaces in backticks: "`Current (mA)` / 0.09".
+Expressions use column names; put names with spaces in backticks: "`Current (mA)` / 0.09". Conditions: "-20 < V < 20 and J > 0". A column made by a step can be named as x, y or z.
 
 ## Fitting
 

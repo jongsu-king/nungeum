@@ -434,12 +434,14 @@ fn xy(data: &Value, x: Option<String>, y: Option<String>, e: Option<String>, ste
     let mut t = load(data, base)?;
     let numeric: Vec<String> = t.columns.iter().filter(|c| matches!(c.data, table::ColData::Num(_))).map(|c| c.name.clone()).collect();
     let xname = match x {
+        // Either column may be made by one of the steps.
+        Some(x) if ops::makes(steps, &x) => x,
         Some(x) => t.col(&x).map_err(|e| e.at("x"))?.name.clone(),
         None => numeric.iter().find(|n| Some(*n) != y.as_ref()).cloned().ok_or_else(|| NgError::new("data", "the table has no numeric column to use as x"))?,
     };
     let yname = match y {
-        // The y column may be made by a `compute` step.
-        Some(y) => t.col(&y).map(|c| c.name.clone()).unwrap_or(y),
+        Some(y) if ops::makes(steps, &y) => y,
+        Some(y) => t.col(&y).map_err(|e| e.at("y"))?.name.clone(),
         None => {
             let rest: Vec<&String> = numeric.iter().filter(|n| **n != xname).collect();
             if rest.len() != 1 {
@@ -448,7 +450,7 @@ fn xy(data: &Value, x: Option<String>, y: Option<String>, e: Option<String>, ste
             rest[0].clone()
         }
     };
-    let ctx = Ctx { x: Some(xname.clone()), y: t.col(&yname).is_ok().then(|| yname.clone()) };
+    let ctx = Ctx { x: Some(xname.clone()), y: Some(yname.clone()) };
     let mut notes = ops::apply_steps(&mut t, steps, &ctx)?;
     notes.extend(t.notes.clone());
     Ok(Xy {
@@ -538,7 +540,11 @@ fn run_global(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
             let ry: Vec<f64> = inside.iter().map(|k| d.y[*k] - curve(i, d.x[*k])).collect();
             low.push(json!({"type": "scatter", "x": rx, "y": ry, "marker": "circle", "marker_size": ms * 0.8, "color": color, "label": format!("{i}")}));
         }
-        let (xl, yl) = (&read[0].xlabel, if read.iter().all(|d| d.ylabel == read[0].ylabel) { &read[0].ylabel } else { "y" });
+        let span = (r.range.is_some() || sets.iter().any(|s| s.range.is_some())).then(|| {
+            let ends = |k: usize| out["datasets"].as_array().unwrap().iter().map(move |d| d["x_range"][k].as_f64().unwrap());
+            [ends(0).fold(f64::INFINITY, f64::min), ends(1).fold(f64::NEG_INFINITY, f64::max)]
+        });
+        let (xl, yl) = (fit_axis(&read[0].xlabel, span), if read.iter().all(|d| d.ylabel == read[0].ylabel) { &read[0].ylabel } else { "y" });
         let fig = json!({
             "width": 85, "height": 85,
             "layout": {"cols": 1, "rows": 4, "share_x": true},
@@ -617,12 +623,13 @@ fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
         if let Some(e) = &d.e {
             data["yerr"] = json!(e);
         }
+        let xl = fit_axis(&d.xlabel, fitted.range.map(|_| [lo, hi]));
         let fig = json!({
             "width": 85, "height": 85,
             "layout": {"cols": 1, "rows": 4, "share_x": true},
             "panels": [
-                {"row": 0, "rowspan": 3, "x": d.xlabel, "y": d.ylabel, "series": [data]},
-                {"row": 3, "x": d.xlabel, "y": "Residual", "series": [{"type": "scatter", "x": rx, "y": ry, "marker_size": ms * 0.8, "color": "#555555"}],
+                {"row": 0, "rowspan": 3, "x": xl, "y": d.ylabel, "series": [data]},
+                {"row": 3, "x": xl, "y": "Residual", "series": [{"type": "scatter", "x": rx, "y": ry, "marker_size": ms * 0.8, "color": "#555555"}],
                  "annotations": [{"type": "hline", "y": 0, "color": "#d55e00", "dash": "solid"}]}
             ]
         });
@@ -635,6 +642,15 @@ fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
         }
     }
     Ok(Reply { json: out, image: preview })
+}
+
+/// The x axis of a fit figure. When only a range was fitted, the figure shows
+/// that range and a little of the data on both sides.
+fn fit_axis(label: &str, range: Option<[f64; 2]>) -> Value {
+    match range {
+        Some([lo, hi]) if hi > lo => json!({"label": label, "min": lo - 0.15 * (hi - lo), "max": hi + 0.15 * (hi - lo)}),
+        _ => json!(label),
+    }
 }
 
 fn run_plot(spec: FigureSpec, base: Option<&Path>, image: bool) -> Result<Reply> {

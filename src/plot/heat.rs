@@ -293,12 +293,12 @@ pub fn resolve(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, diags: &m
         let names_on_x = is_col(&ss.y);
         let (row_ref, name_ref, name_role) = if names_on_x { (&ss.y, &ss.x, "x") } else { (&ss.x, &ss.y, "y") };
         let row_name = match row_ref {
-            Some(r) => bind(&mut wt, r, if names_on_x { "y" } else { "x" }, had)?,
+            Some(r) => bind(&mut wt, r, if names_on_x { "y" } else { "x" }, had, &ss.transform)?,
             None => wt.columns.first().map(|c| c.name.clone()).ok_or_else(|| NgError::new("spec", "the heatmap has no data").at("z"))?,
         };
         let cols: Vec<String> = match list {
             None => numeric(&wt).into_iter().filter(|n| *n != row_name).collect(),
-            Some(l) => l.iter().map(|n| Ok(wt.col(n)?.name.clone())).collect::<Result<_>>().map_err(|e: NgError| e.at("z"))?,
+            Some(l) => l.iter().map(|n| if ops::makes(&ss.transform, n) { Ok(n.clone()) } else { Ok(wt.col(n)?.name.clone()) }).collect::<Result<_>>().map_err(|e: NgError| e.at("z"))?,
         };
         if cols.is_empty() {
             return Err(NgError::new("spec", "there are no numeric columns for `z`").at("z"));
@@ -331,7 +331,7 @@ pub fn resolve(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, diags: &m
 
     // --- a long table: one row per point
     let all = numeric(&wt);
-    let mut pick = |r: &Option<ColRef>, role: &str| -> Result<Option<String>> { r.as_ref().map(|r| bind(&mut wt, r, role, had).map_err(|e| e.at(role))).transpose() };
+    let mut pick = |r: &Option<ColRef>, role: &str| -> Result<Option<String>> { r.as_ref().map(|r| bind(&mut wt, r, role, had, &ss.transform).map_err(|e| e.at(role))).transpose() };
     let (mut xn, mut yn, mut zn) = (pick(&ss.x, "x")?, pick(&ss.y, "y")?, pick(&ss.z, "z")?);
     if xn.is_none() || yn.is_none() || zn.is_none() {
         let mut free: Vec<&String> = all.iter().filter(|c| ![&xn, &yn, &zn].iter().any(|n| n.as_ref() == Some(c))).collect();
