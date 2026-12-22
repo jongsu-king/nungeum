@@ -169,3 +169,9 @@ fn gaps_and_mixed_sweeps_are_reported() {
     let r = ok("integrate", json!({"data": {"columns": {"x": [0, 1, 2, 1, 0], "y": [0, 1, 2, 1, 0]}}}));
     assert!(r["notes"][0].as_str().unwrap().contains("changes direction"));
 }
+
+#[test]
+fn axes_that_both_start_at_zero_are_fine() {
+    let r = ok("plot", json!({"x": {"label": "x", "min": 0, "max": 1.2}, "y": {"label": "y", "min": 0, "max": 25}, "series": [{"x": [0, 1], "y": [3, 20]}]}));
+    assert_eq!(r["ok"], true, "{r}");
+}

@@ -67,7 +67,9 @@ impl TextItem {
             Anchor::End => (self.x - w, self.x),
         };
         let mut top = self.y - 0.74 * self.size;
-        let mut bottom = self.y + 0.21 * self.size;
+        // Digits and most capitals stop at the baseline.
+        let flat = text::plain(&self.runs).chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() && c != 'Q' || " .+-−×%".contains(c));
+        let mut bottom = self.y + if flat { 0.02 } else { 0.21 } * self.size;
         if text::has_superscript(&self.runs) {
             top -= 0.14 * self.size;
         }
@@ -417,7 +419,7 @@ mod tests {
 
     #[test]
     fn rotated_text_box() {
-        let t = TextItem {
+        let mut t = TextItem {
             x: 100.0,
             y: 50.0,
             runs: text::literal("0000"),
@@ -430,9 +432,13 @@ mod tests {
             what: String::new(),
         };
         let b = t.bbox();
-        // Width 22.24 runs vertically, the 9.5 pt line height horizontally (left of the baseline).
+        // Width 22.24 runs vertically, the 7.6 pt digit height horizontally (left of the baseline).
         assert!((b[3] - b[1] - 22.24).abs() < 0.01, "{b:?}");
-        assert!((b[2] - b[0] - 9.5).abs() < 0.01, "{b:?}");
+        assert!((b[2] - b[0] - 7.6).abs() < 0.01, "{b:?}");
+        // Letters may reach below the baseline.
+        t.runs = text::literal("page");
+        let d = t.bbox();
+        assert!((d[2] - d[0] - 9.5).abs() < 0.01, "{d:?}");
         assert!(b[0] < 100.0 && b[2] > 100.0);
     }
 

@@ -1,74 +1,394 @@
 # nungeum
 
-[한국어](README_KO.md)
+[한국어](README_KO.md) · [Releases](https://github.com/jongsu-king/nungeum/releases) · [Changelog](CHANGELOG.md)
+
+[![CI](https://github.com/jongsu-king/nungeum/actions/workflows/ci.yml/badge.svg)](https://github.com/jongsu-king/nungeum/actions/workflows/ci.yml)
 
 Scientific graphs and curve fitting for AI agents. Send a JSON request, get a JSON report and a figure (PNG, SVG, PDF). One executable, used from the command line or as an MCP server.
 
+The name is Korean for the marks on a ruler or an axis (눈금).
+
 ![Example with four panels](docs/panels.png)
 
-- **Figures are also described in words.** The report gives axis ranges, ticks, point counts and fit results, and `diagnostics` flags overlapping or cut-off text, a legend on top of data, and points outside the axes.
+*Drawn from [examples/panels.json](examples/panels.json). All example data is synthetic.*
+
+**Contents:** [Why](#why) · [Install](#install) · [First steps](#first-steps) · [MCP server](#mcp-server) · [Reading files](#reading-files) · [Figures](#figures) · [Fitting](#fitting) · [Peaks and areas](#peaks-and-areas) · [Data steps](#data-steps) · [Reports and errors](#reports-and-errors) · [Accuracy](#accuracy) · [Limits](#limits) · [Development](#development)
+
+## Why
+
+An agent that writes plotting code often cannot see that a legend covers a peak, that a unit is missing, or that a fit ran to a meaningless answer. nungeum is built around that:
+
+- **Figures are also described in words.** The report gives axis ranges, ticks, point counts and fit results, and `diagnostics` flags overlapping or cut-off text, a legend on top of data, a line drawn across missing data, and more.
 - **Bad requests fail loudly.** An unknown option is an error that says where it is and suggests the likely name.
 - **Fits come with reasons for doubt.** Standard errors, convergence, parameter correlation and residual randomness are checked and listed in `warnings`.
-- **Source data is safe.** A file that was read is never overwritten by `fit` or `transform`, and reports carry its SHA-256.
-
-Version 0.1.0 is an early release. It has been tested on synthetic data and on a small set of real files: X-ray diffraction, solar-cell J-V, emission spectra, a Franck-Hertz sweep, a temperature log and an NMR spectrum.
+- **Source data is safe.** `fit` and `transform` never overwrite the file they read, and reports carry its SHA-256.
+- **Defaults suit a journal column.** 85 mm wide, 7 pt sans-serif, 300 dpi, a colorblind-safe palette.
 
 ## Install
 
-Download the archive for your system from [Releases](https://github.com/jongsu-king/nungeum/releases) and unpack it. The programs are not code-signed: on macOS, clear the download flag with `xattr -d com.apple.quarantine nungeum`; on Windows, SmartScreen may ask for confirmation.
+Download the archive for your system from [Releases](https://github.com/jongsu-king/nungeum/releases) and unpack it. Nothing else is needed except at least one font on the system.
 
-## Build
+| System | File name ends with |
+|---|---|
+| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
+| Windows 64-bit | `x86_64-pc-windows-msvc.zip` |
+| Linux 64-bit | `x86_64-unknown-linux-musl.tar.gz` |
 
-Needs a recent stable Rust toolchain.
+The programs are not code-signed. On macOS, clear the download flag:
+
+```bash
+xattr -d com.apple.quarantine nungeum
+```
+
+On Windows, SmartScreen may ask for confirmation. `SHA256SUMS.txt` in each release has the checksums.
+
+To build from source with a recent stable Rust toolchain:
 
 ```bash
 cargo build --release
 ```
 
-The executable is `target/release/nungeum`. Text is drawn with the fonts installed on the system.
+The executable is then `target/release/nungeum`.
 
-## Command line
+## First steps
+
+The commands below run in the folder that holds `examples`, with `nungeum` on the `PATH`.
+
+**1. Look at the file.**
 
 ```bash
-nungeum inspect examples/spectrum.csv
-nungeum plot examples/panels.json
-nungeum fit examples/fit.json
+nungeum inspect examples/decay.csv
 ```
 
-A request is a JSON file, inline JSON starting with `{`, or `-` for standard input. Relative paths in a request file start from its folder. Exit status: 0 done, 1 failed, 2 bad request.
+The answer lists each column with its unit, range and ordering, the suggested x column, how the file was read, and the first and last rows.
+
+**2. Draw it.** This is [examples/decay.json](examples/decay.json):
+
+```json
+{
+  "data": "decay.csv",
+  "y": "PL intensity (a.u.)",
+  "series": [
+    {
+      "type": "scatter", "x": "Time", "y": "PL", "yerr": "err", "label": "Film",
+      "fit": {"model": "exp_decay", "annotate": true}
+    }
+  ],
+  "output": ["out/decay.png", "out/decay.pdf"]
+}
+```
+
+```bash
+nungeum plot examples/decay.json
+```
+
+**3. Read `ok` and `diagnostics`** in the answer. `"ok": true` means nothing needs fixing.
+
+### Commands
 
 | Command | Purpose |
 |---|---|
-| `inspect` | Columns, units, ranges, first and last rows |
-| `plot` | Line, scatter, bar, step, area, band, histogram, function; second y axis, log axes, panels, annotations |
-| `fit` | Peaks, decays, polynomials, logistic, sine, sums of these, or your own formula |
-| `peaks`, `integrate` | Peak finding, areas |
-| `transform` | Crop, baseline, smooth, normalize, derivative, computed columns; saves CSV |
-| `models`, `schema`, `guide` | Fit models, request schemas, guide with examples |
+| `inspect FILE` | Columns, units, ranges, first and last rows |
+| `plot REQUEST` | Draw a figure. `-o FILE` overrides `output` |
+| `fit REQUEST` | Fit a model to data |
+| `peaks REQUEST` | Find peaks or valleys |
+| `integrate REQUEST` | Areas over x intervals |
+| `transform REQUEST` | Apply data steps, save CSV |
+| `models [MODEL]` | List fit models, or the parameters of one |
+| `schema COMMAND` | JSON Schema of a request |
+| `guide` | Short guide written for agents |
 | `mcp` | MCP server on standard input and output |
 
-## MCP
+`REQUEST` is a JSON file, inline JSON starting with `{`, or `-` for standard input. Relative paths inside a request file start from its folder. `--compact` prints JSON on one line.
 
-Add it to the configuration of any MCP client. `plot` and `fit` also return a preview image.
+## MCP server
+
+Add nungeum to the configuration of any MCP client that starts local servers:
 
 ```json
 {"mcpServers": {"nungeum": {"command": "/path/to/nungeum", "args": ["mcp"]}}}
 ```
 
-## Fit example
+The tools are `inspect`, `plot`, `fit`, `peaks`, `integrate`, `transform`, `models` and `guide`. They take the same JSON as the command line. `plot` and `fit` also return a preview image. Use absolute file paths, because the working folder of the server is up to the client.
+
+The server runs on your computer and makes no network requests. It reads the files named in a request and writes the files named in `output`, with the rights of the user who started it.
+
+## Reading files
+
+Delimited text is read without settings: comma, tab, semicolon, pipe or spaces; decimal point or comma; UTF-8, UTF-16 or Latin-1. Units are taken from headers such as `Voltage (V)` or from a units row. Instrument header blocks, settings written beside the first rows, and columns of unequal length are handled. JCAMP-DX is read when its numbers are uncompressed.
+
+When detection goes wrong, set the options by hand:
+
+```json
+{
+  "data": {"file": "iv.csv", "delimiter": ",", "header": true, "skip_rows": 0, "decimal": "."},
+  "series": [{"x": "Voltage", "y": "Light"}],
+  "output": "out/iv.png"
+}
+```
+
+Data can also be given in the request: `{"columns": {"x": [1, 2, 3], "y": [2.1, 3.9, 6.2]}}`, or as arrays directly in a series. `null` is a missing value. Several files get names: `{"light": "a.csv", "dark": "b.csv"}`, used as `"data": "light"` in a series.
+
+## Figures
+
+### Series
+
+| `type` | Draws | Main fields |
+|---|---|---|
+| `line` (default) | Connected line | `x`, `y`, `marker`, `dash` |
+| `scatter` | Markers | `x`, `y`, `yerr`, `xerr` |
+| `bar` | Bars, side by side when there are several series | text `x` for categories |
+| `step` | Stair steps centered on x | `x`, `y` |
+| `area` | Line filled down to zero | `x`, `y` |
+| `band` | Filled band | `ymin`, `ymax` |
+| `histogram` | Histogram | `x`, `bins`, `density` |
+| `function` | Curve from a formula in x | `expr`, `range` |
+
+All series accept `label`, `color`, `line_width`, `opacity`, `axis` (`"y2"` for a second y axis), `scale`, `offset` (for stacked spectra) and `transform` ([data steps](#data-steps)).
+
+### Axes
+
+An axis is a label, or an object with `label`, `min`, `max`, `scale` (`"log"`), `tick_step`, `ticks`, `tick_labels`, `minor`, `format` (`".2f"`, `".1e"`, `"%"`), `invert` and `grid`. Without a label, the column name and unit are used.
+
+### Label markup
+
+| Write | Get |
+|---|---|
+| `cm^{-2}` | cm⁻² |
+| `E_{ads}` | E with subscript ads |
+| `2\theta (\degree)` | 2θ (°) |
+| `\AA`, `\mum` | Å, μm |
+| `\textit{T}`, `\textbf{a}` | italic, bold |
+
+In JSON, write each backslash twice: `"2\\theta"`.
+
+### Annotations
+
+`text`, `arrow`, `hline`, `vline`, `hspan`, `vspan`, `line` and `rect`. Positions are in axis units, or in fractions of the plot area with `"coords": "axes"` where offered.
+
+```json
+{
+  "data": "iv.csv",
+  "x": {"label": "Voltage (V)", "max": 1.2},
+  "y": {"label": "Current density (mA cm^{-2})", "min": 0, "max": 25},
+  "series": [
+    {"x": "Voltage", "y": "Light", "label": "Light"},
+    {"x": "Voltage", "y": "Dark", "label": "Dark", "dash": "dash"}
+  ],
+  "legend": "left",
+  "annotations": [
+    {"type": "vspan", "x1": 0.98, "x2": 1.06},
+    {"type": "text", "x": 0.96, "y": 10, "anchor": "right", "text": "maximum power"}
+  ],
+  "output": "out/annotated.png"
+}
+```
+
+### Several panels
+
+```json
+{
+  "preset": "double",
+  "height": 65,
+  "layout": {"cols": 2, "tags": true},
+  "panels": [
+    {"x": "Time (ns)", "y": "PL (a.u.)", "series": [{"data": "decay.csv", "x": "Time", "y": "PL"}]},
+    {"x": "2\\theta (\\degree)", "y": "Intensity", "series": [{"data": "spectrum.csv"}]}
+  ],
+  "output": "out/two.png"
+}
+```
+
+`layout` takes `rows`, `cols`, `hgap`, `vgap`, `share_x`, `share_y` and `tags`. `row`, `col`, `rowspan` and `colspan` place a panel by hand.
+
+### Size and style
+
+| `preset` | Size | Text |
+|---|---|---|
+| `single` (default) | 85 mm wide | 7 pt |
+| `double` | 178 mm wide | 7 pt |
+| `square` | 85 × 85 mm | 7 pt |
+| `slide` | 254 × 143 mm | 16 pt |
+
+`width`, `height`, `unit` and `dpi` override the preset. `style` takes `font`, `font_size`, `line_width`, `marker_size`, `axis_width`, `tick_length`, `tick_direction`, `frame` (`"open"`), `mirror_ticks`, `minor_ticks`, `grid`, `background` and `palette` (`okabe-ito`, `tol-bright`, `tol-muted`, `classic`, `grayscale`, `viridis`, `plasma`, `inferno`, `coolwarm`, or a list of colors).
+
+`legend` is a position (`"best"`, `"top-left"`, `"outside-right"`, …) or `false`. By default it takes the emptiest corner, and the y axis is extended when no corner is free.
+
+## Fitting
+
+```json
+{
+  "data": "spectrum.csv",
+  "model": "2 gaussian + linear",
+  "range": [13, 16],
+  "params": {"gaussian1_center": {"init": 14.1, "min": 14, "max": 14.2}},
+  "output": "out/fit.png"
+}
+```
 
 ![Two Gaussians on a sloping background, with residuals](docs/fit.png)
 
-Six fits (two Gaussians on a line, weighted exponential with and without absolute errors, pseudo-Voigt, logistic, sine) were compared with SciPy `curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%.
+`output` draws the data, the fit, its components and the residuals. Starting values are estimated, so `params` is optional. A parameter can be a starting value, or an object with `init`, `min`, `max` and `fixed`.
 
-## Not there yet
+| Model | Parameters |
+|---|---|
+| `constant`, `linear`, `poly2`, `poly3`, … | `c`; `intercept`, `slope`; polynomial coefficients |
+| `gaussian` | `height`, `center`, `fwhm` |
+| `lorentzian` | `height`, `center`, `fwhm` |
+| `pseudo_voigt` | `height`, `center`, `fwhm`, `eta` |
+| `exp_decay` | `y0`, `amplitude`, `tau` |
+| `biexp_decay` | `y0`, `a1`, `tau1`, `a2`, `tau2` |
+| `stretched_exp` | `y0`, `amplitude`, `tau`, `beta` |
+| `power_law` | `amplitude`, `exponent` |
+| `logistic` | `bottom`, `top`, `x0`, `k` |
+| `hill` | `vmax`, `k`, `n` |
+| `sine` | `y0`, `amplitude`, `frequency`, `phase` |
+| `expr` | your own names, from the formula in `expr` |
 
-Contour plots, heat maps and 3D, reading Excel files, an interactive window, global fits across datasets.
+Join models with `+`, and repeat one with a number: `"2 lorentzian + constant"`. Parameters are then named after the component, such as `lorentzian2_center`. `nungeum models "2 lorentzian + constant"` lists them.
 
-## Test
+Your own formula:
+
+```json
+{
+  "data": "decay.csv",
+  "y": "PL",
+  "model": "expr",
+  "expr": "A*exp(-(x/tau)^b) + c",
+  "params": {"A": 1, "tau": 20, "b": {"init": 1, "fixed": true}, "c": 0}
+}
+```
+
+`yerr` names a column of 1σ uncertainties and makes the fit weighted. Errors are scaled by the reduced chi-square unless `absolute_sigma` is `true`. `predict` evaluates the fitted curve at given x values.
+
+### Reading the answer
+
+Shortened answer of `nungeum fit '{"data": "examples/decay.csv", "y": "PL", "yerr": "err", "model": "exp_decay"}'`:
+
+```text
+"converged": true,
+"params": {
+  "tau": {"value": 21.37355626, "stderr": 0.2676, "ci95": [20.837783, 21.909329]}, …
+},
+"derived": {"half_life": {"value": 14.81502, "stderr": 0.1855}},
+"stats": {"reduced_chi2": 0.78915152, "r2": 0.9982986061, …},
+"warnings": []
+```
+
+- `converged` must be `true`.
+- `stderr` is one standard error; `ci95` is the 95% confidence interval.
+- `warnings` lists reasons to distrust the numbers. Pass them on with the result.
+- A high R² alone does not show that the model is right. Look at the residuals.
+
+## Peaks and areas
+
+```json
+{
+  "data": "spectrum.csv",
+  "steps": [{"op": "baseline"}, {"op": "smooth", "window": 9}],
+  "options": {"min_prominence": 200}
+}
+```
+
+`peaks` returns position, height, prominence and width at half prominence. Without `min_prominence`, the threshold is taken from the noise and ripple around each peak. That default favors few false peaks and can miss weak ones; the report says how many maxima were left out. Other options are `min_height`, `min_distance`, `max_peaks` and `valleys`.
+
+`integrate` takes `ranges`, a list of `[from, to]` intervals, and uses the trapezoid rule.
+
+## Data steps
+
+Used as `transform` in a series and as `steps` in `fit`, `peaks`, `integrate` and `transform`. They run in order.
+
+| `op` | Does | Options |
+|---|---|---|
+| `crop` | Keep an x interval | `min`, `max` |
+| `filter` | Keep rows where a condition holds | `expr` |
+| `compute` | New column from a formula | `expr`, `as`, `unit` |
+| `scale` | Multiply and shift | `factor`, `offset` |
+| `smooth` | Savitzky–Golay, moving average or median | `method`, `window`, `order` |
+| `baseline` | Subtract a background | `method` (`als`, `polynomial`, `linear`, `constant`), `lambda`, `p`, `order`, `regions` |
+| `normalize` | By maximum, range, area, sum or the value at one x | `method`, `at`, `range` |
+| `derivative` | First or second derivative | `order` |
+| `integrate` | Running integral | |
+| `interpolate` | Even x grid | `method`, `n` or `step` |
+| `sort`, `drop_missing` | Order rows, drop gaps | `by`, `columns` |
+
+```json
+{
+  "data": "iv.csv",
+  "steps": [
+    {"op": "compute", "expr": "Voltage * Light", "as": "Power", "unit": "mW/cm2"},
+    {"op": "filter", "expr": "Power > 0"}
+  ],
+  "output": "out/power.csv"
+}
+```
+
+Put column names with spaces or symbols in backticks inside a formula.
+
+## Reports and errors
+
+`plot` returns the size, the data sources with their SHA-256, and for each panel the axes, legend position and series. `points_outside_axes` counts data hidden by the axis limits. `diagnostics` holds what to fix (`warning`) or to know (`info`):
+
+| About | Codes |
+|---|---|
+| Text | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
+| Legend and notes | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
+| Data | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `nothing_to_draw`, `empty_series`, `empty_panel` |
+| Look | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
+| Fit | `fit_warning` |
+
+Errors are JSON too, with the place and, where possible, a suggestion:
+
+```text
+{"error": {"code": "column_not_found",
+           "message": "no column named 'Lihgt'",
+           "hint": "did you mean 'Light'? available columns: Voltage, Light, Dark",
+           "at": "series[0].y"}}
+```
+
+Exit status: 0 done, 1 failed, 2 bad request.
+
+## Accuracy
+
+**Against SciPy.** Six fits (two Gaussians on a line, weighted exponential with relative and with absolute errors, pseudo-Voigt, logistic, sine) were compared with `scipy.optimize.curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%.
+
+**On real files.**
+
+- Four solar-cell J-V scans: short-circuit current, open-circuit voltage and maximum power agreed with the values written by the instrument to within 0.2%.
+- Four X-ray diffraction scans: 43 of 50 peaks found by a separate analysis program were matched to within 0.05° with the default threshold. Weak peaks account for most of the rest.
+- Emission spectra, a temperature log, a Franck-Hertz sweep and an NMR spectrum were read and drawn, without reference values to compare.
+
+Version 0.1.0 is an early release. Check important results with a second program.
+
+## Limits
+
+- No contour plots, heat maps or 3D.
+- No Excel files; export the sheet as CSV.
+- No fit with parameters shared across datasets.
+- No interactive window.
+- Text layout is computed from built-in Helvetica widths. With a very different font, check the picture as well as the report.
+
+## Development
 
 ```bash
 cargo test
 ```
 
-All data in `examples/` is synthetic. MIT license.
+CI runs the tests on Linux, macOS and Windows. Pushing a tag `v*` builds the release archives and makes a draft release.
+
+| Path | Contents |
+|---|---|
+| `src/table.rs` | Reading files |
+| `src/ops.rs` | Data steps, peaks, areas |
+| `src/fit.rs` | Models and least squares |
+| `src/plot/` | Layout, drawing, checks, PNG and PDF |
+| `src/api.rs` | The commands |
+| `src/mcp.rs`, `src/main.rs` | MCP server, command line |
+| `src/guide.md` | The guide shown to agents |
+
+Bug reports are welcome in [Issues](https://github.com/jongsu-king/nungeum/issues). A small file that reproduces a reading problem helps most; remove anything private first.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Release archives include the licenses of the bundled crates in `THIRD_PARTY_LICENSES.txt`.

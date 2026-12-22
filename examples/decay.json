@@ -1,0 +1,11 @@
+{
+  "data": "decay.csv",
+  "y": "PL intensity (a.u.)",
+  "series": [
+    {
+      "type": "scatter", "x": "Time", "y": "PL", "yerr": "err", "label": "Film",
+      "fit": {"model": "exp_decay", "annotate": true}
+    }
+  ],
+  "output": ["out/decay.png", "out/decay.pdf"]
+}

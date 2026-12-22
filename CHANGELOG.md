@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Tick labels at a corner where both axes start at zero are no longer reported as overlapping.
+- Detailed README in English and Korean.
+
 ## 0.1.0 - 2026-12-22
 
 First release: `inspect`, `plot`, `fit`, `peaks`, `integrate`, `transform`, `models`, `schema`, `guide` and an MCP server.

@@ -1,70 +1,396 @@
 # nungeum (눈금)
 
-[English](README.md)
+[English](README.md) · [릴리스](https://github.com/jongsu-king/nungeum/releases) · [변경 기록](CHANGELOG.md)
 
-AI 에이전트가 쓰는 과학 그래프·데이터 분석 도구. JSON으로 요청하면 JSON 보고와 그림(PNG, SVG, PDF)을 돌려준다. 실행 파일 하나이고, 명령줄과 MCP 서버로 쓴다.
+[![CI](https://github.com/jongsu-king/nungeum/actions/workflows/ci.yml/badge.svg)](https://github.com/jongsu-king/nungeum/actions/workflows/ci.yml)
+
+AI 에이전트가 쓰는 과학 그래프·피팅 도구다. JSON으로 요청하면 JSON 보고와 그림(PNG, SVG, PDF)을 돌려준다. 실행 파일 하나이고, 명령줄이나 MCP 서버로 쓴다.
 
 ![여러 패널 예제](docs/panels.png)
 
-사람용 프로그램과 다른 점:
+*[examples/panels.json](examples/panels.json)으로 그렸다. 예제 데이터는 모두 합성한 것이다.*
 
-- **그림을 말로도 돌려준다.** 축 범위, 눈금, 시리즈별 점 수와 범위, 피팅 결과를 보고하고, 글자 겹침·잘림·범례가 데이터를 가림·축 밖의 점을 `diagnostics`로 알린다.
+**차례:** [왜 만들었나](#왜-만들었나) · [설치](#설치) · [처음 써 보기](#처음-써-보기) · [MCP 서버](#mcp-서버) · [파일 읽기](#파일-읽기) · [그림](#그림) · [피팅](#피팅) · [피크와 넓이](#피크와-넓이) · [데이터 처리 단계](#데이터-처리-단계) · [보고와 오류](#보고와-오류) · [정확도](#정확도) · [한계](#한계) · [개발](#개발)
+
+## 왜 만들었나
+
+그래프 코드를 쓰는 에이전트는 범례가 피크를 가렸는지, 단위가 빠졌는지, 피팅이 엉뚱한 답으로 갔는지 보지 못할 때가 많다. nungeum은 이 점을 중심에 두고 만들었다.
+
+- **그림을 말로도 돌려준다.** 축 범위, 눈금, 점 수, 피팅 결과를 보고한다. 글자 겹침과 잘림, 데이터를 가린 범례, 빈 구간을 가로지른 선 등은 `diagnostics`로 알린다.
 - **틀린 요청은 조용히 넘기지 않는다.** 모르는 옵션은 오류이고, 위치와 비슷한 이름을 알려 준다.
 - **피팅은 의심할 이유를 함께 준다.** 표준오차, 수렴 여부, 매개변수 상관, 잔차의 무작위성을 검사해 `warnings`에 적는다.
-- **원본을 지킨다.** `fit`과 `transform`은 읽은 데이터 파일을 덮어쓰지 않고, 보고에 파일의 SHA-256을 남긴다.
-
-0.1.0은 초기 버전이다. 합성 데이터와 소수의 실측 파일(XRD, 태양전지 J-V, 발광 스펙트럼, 프랑크-헤르츠, 온도 기록, NMR)로 시험했다.
+- **원본을 지킨다.** `fit`과 `transform`은 읽은 파일을 덮어쓰지 않고, 보고에 SHA-256을 남긴다.
+- **기본값이 학술지 한 단에 맞는다.** 폭 85 mm, 7 pt 산세리프, 300 dpi, 색각 이상을 고려한 색.
 
 ## 설치
 
-[Releases](https://github.com/jongsu-king/nungeum/releases)에서 운영체제에 맞는 압축 파일을 받아 푼다. 코드 서명은 없다. macOS에서는 `xattr -d com.apple.quarantine nungeum`으로 다운로드 표시를 지우고, Windows에서는 SmartScreen이 확인을 물을 수 있다.
+[릴리스](https://github.com/jongsu-king/nungeum/releases)에서 운영체제에 맞는 압축 파일을 받아 푼다. 시스템에 글꼴이 하나 이상 있으면 된다.
 
-## 빌드
+| 운영체제 | 파일 이름 끝 |
+|---|---|
+| macOS, Apple 실리콘 | `aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
+| Windows 64비트 | `x86_64-pc-windows-msvc.zip` |
+| Linux 64비트 | `x86_64-unknown-linux-musl.tar.gz` |
+
+코드 서명은 없다. macOS에서는 다운로드 표시를 지운다.
+
+```bash
+xattr -d com.apple.quarantine nungeum
+```
+
+Windows에서는 SmartScreen이 확인을 물을 수 있다. 체크섬은 각 릴리스의 `SHA256SUMS.txt`에 있다.
+
+소스에서 빌드하려면 최신 안정판 Rust가 필요하다.
 
 ```bash
 cargo build --release
 ```
 
-실행 파일은 `target/release/nungeum`이다. 그림의 글자는 시스템 글꼴로 그린다.
+실행 파일은 `target/release/nungeum`에 생긴다.
 
-## 명령줄
+## 처음 써 보기
+
+아래 명령은 `examples`가 있는 폴더에서 실행한다. `nungeum`은 `PATH`에 있어야 한다.
+
+**1. 파일을 살펴본다.**
 
 ```bash
-nungeum inspect examples/spectrum.csv
-nungeum plot examples/panels.json
-nungeum fit examples/fit.json
+nungeum inspect examples/decay.csv
 ```
 
-요청은 JSON 파일, `{`로 시작하는 JSON, 또는 `-`(표준 입력)이다. 파일 안의 상대 경로는 그 파일의 폴더를 기준으로 한다. 종료 코드는 0 성공, 1 실패, 2 잘못된 요청이다.
+열마다 단위, 범위, 정렬 상태를 알려 주고, x로 쓸 만한 열, 파일을 읽은 방식, 앞뒤 행을 보여 준다.
+
+**2. 그린다.** [examples/decay.json](examples/decay.json)의 내용이다.
+
+```json
+{
+  "data": "decay.csv",
+  "y": "PL intensity (a.u.)",
+  "series": [
+    {
+      "type": "scatter", "x": "Time", "y": "PL", "yerr": "err", "label": "Film",
+      "fit": {"model": "exp_decay", "annotate": true}
+    }
+  ],
+  "output": ["out/decay.png", "out/decay.pdf"]
+}
+```
+
+```bash
+nungeum plot examples/decay.json
+```
+
+**3. 답에서 `ok`와 `diagnostics`를 읽는다.** `"ok": true`면 고칠 것이 없다.
+
+### 명령
 
 | 명령 | 하는 일 |
 |---|---|
-| `inspect` | 열, 단위, 범위, 앞뒤 행 요약 |
-| `plot` | 그림. 선·산점·막대·계단·면적·띠·히스토그램·함수, 이중 축, 로그 축, 여러 패널, 주석 |
-| `fit` | 피크, 감쇠, 다항식, 로지스틱, 사인, 이들의 합, 직접 쓴 식 |
-| `peaks`, `integrate` | 피크 찾기, 구간 넓이 |
-| `transform` | 자르기, 기준선, 평활, 정규화, 미분, 열 계산 등. CSV 저장 |
-| `models`, `schema`, `guide` | 모델 목록, 요청 스키마, 예제가 있는 안내 |
-| `mcp` | MCP 서버(표준 입출력) |
+| `inspect 파일` | 열, 단위, 범위, 앞뒤 행 |
+| `plot 요청` | 그림 그리기. `-o 파일`은 `output`보다 우선한다 |
+| `fit 요청` | 피팅 |
+| `peaks 요청` | 피크나 골 찾기 |
+| `integrate 요청` | x 구간별 넓이 |
+| `transform 요청` | 데이터 처리, CSV 저장 |
+| `models [모델]` | 피팅 모델 목록, 또는 한 모델의 매개변수 |
+| `schema 명령` | 요청의 JSON 스키마 |
+| `guide` | 에이전트용 짧은 안내 |
+| `mcp` | 표준 입출력 MCP 서버 |
 
-## MCP로 연결
+`요청`은 JSON 파일, `{`로 시작하는 JSON, 또는 `-`(표준 입력)이다. 요청 파일 안의 상대 경로는 그 파일의 폴더가 기준이다. `--compact`를 붙이면 JSON을 한 줄로 낸다.
 
-MCP를 지원하는 프로그램의 설정에 넣는다.
+## MCP 서버
+
+로컬 서버를 실행하는 MCP 클라이언트의 설정에 넣는다.
 
 ```json
 {"mcpServers": {"nungeum": {"command": "/path/to/nungeum", "args": ["mcp"]}}}
 ```
 
-`plot`과 `fit`은 미리보기 PNG도 함께 돌려준다.
+도구는 `inspect`, `plot`, `fit`, `peaks`, `integrate`, `transform`, `models`, `guide`이고, 명령줄과 같은 JSON을 받는다. `plot`과 `fit`은 미리보기 그림도 돌려준다. 서버의 작업 폴더는 클라이언트가 정하므로 파일은 절대 경로로 적는다.
 
-## 아직 없는 것
+서버는 내 컴퓨터에서 돌고 네트워크 요청을 하지 않는다. 실행한 사용자의 권한으로, 요청에 적힌 파일을 읽고 `output`에 적힌 파일을 쓴다.
 
-등고선·히트맵·3D 그림, Excel 파일 읽기, 대화형 화면, 여러 데이터의 동시(전역) 피팅.
+## 파일 읽기
 
-## 시험
+구분자로 나뉜 텍스트는 설정 없이 읽는다. 쉼표, 탭, 세미콜론, 세로줄, 공백 구분과 소수점·소수 쉼표, UTF-8·UTF-16·Latin-1을 알아본다. 단위는 `Voltage (V)` 같은 열 이름이나 단위 행에서 가져온다. 장비가 적은 머리말, 첫 행들 오른쪽에 붙은 설정, 길이가 다른 열도 처리한다. JCAMP-DX는 숫자가 압축되지 않은 파일만 읽는다.
+
+자동 판별이 틀리면 직접 정한다.
+
+```json
+{
+  "data": {"file": "iv.csv", "delimiter": ",", "header": true, "skip_rows": 0, "decimal": "."},
+  "series": [{"x": "Voltage", "y": "Light"}],
+  "output": "out/iv.png"
+}
+```
+
+데이터를 요청 안에 넣을 수도 있다. `{"columns": {"x": [1, 2, 3], "y": [2.1, 3.9, 6.2]}}`처럼 쓰거나, 시리즈에 배열을 바로 적는다. `null`은 빠진 값이다. 파일이 여럿이면 `{"light": "a.csv", "dark": "b.csv"}`처럼 이름을 붙이고, 시리즈에서 `"data": "light"`로 부른다.
+
+## 그림
+
+![한글 라벨, 막대, 히스토그램, 이중 축](docs/korean.png)
+
+*[examples/korean.json](examples/korean.json)*
+
+### 시리즈
+
+| `type` | 그리는 것 | 주요 항목 |
+|---|---|---|
+| `line`(기본) | 이은 선 | `x`, `y`, `marker`, `dash` |
+| `scatter` | 점 | `x`, `y`, `yerr`, `xerr` |
+| `bar` | 막대. 시리즈가 여럿이면 나란히 놓는다 | `x`가 글자면 항목 축 |
+| `step` | x를 가운데에 둔 계단 | `x`, `y` |
+| `area` | 0까지 채운 선 | `x`, `y` |
+| `band` | 띠 | `ymin`, `ymax` |
+| `histogram` | 히스토그램 | `x`, `bins`, `density` |
+| `function` | x에 대한 식 | `expr`, `range` |
+
+모든 시리즈에 `label`, `color`, `line_width`, `opacity`, `axis`(`"y2"`는 오른쪽 축), `scale`, `offset`(스펙트럼 쌓기), `transform`([데이터 처리 단계](#데이터-처리-단계))을 쓸 수 있다.
+
+### 축
+
+축은 라벨만 적거나 객체로 적는다. 객체 항목은 `label`, `min`, `max`, `scale`(`"log"`), `tick_step`, `ticks`, `tick_labels`, `minor`, `format`(`".2f"`, `".1e"`, `"%"`), `invert`, `grid`다. 라벨이 없으면 열 이름과 단위를 쓴다.
+
+### 라벨 표기
+
+| 입력 | 결과 |
+|---|---|
+| `cm^{-2}` | cm⁻² |
+| `E_{ads}` | E에 아래첨자 ads |
+| `2\theta (\degree)` | 2θ (°) |
+| `\AA`, `\mum` | Å, μm |
+| `\textit{T}`, `\textbf{a}` | 기울임, 굵게 |
+
+JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
+
+### 주석
+
+`text`, `arrow`, `hline`, `vline`, `hspan`, `vspan`, `line`, `rect`가 있다. 위치는 축의 단위로 적고, `coords`를 받는 주석은 `"coords": "axes"`로 그림 영역의 비율을 쓸 수 있다.
+
+```json
+{
+  "data": "iv.csv",
+  "x": {"label": "Voltage (V)", "max": 1.2},
+  "y": {"label": "Current density (mA cm^{-2})", "min": 0, "max": 25},
+  "series": [
+    {"x": "Voltage", "y": "Light", "label": "Light"},
+    {"x": "Voltage", "y": "Dark", "label": "Dark", "dash": "dash"}
+  ],
+  "legend": "left",
+  "annotations": [
+    {"type": "vspan", "x1": 0.98, "x2": 1.06},
+    {"type": "text", "x": 0.96, "y": 10, "anchor": "right", "text": "최대 전력"}
+  ],
+  "output": "out/annotated.png"
+}
+```
+
+### 여러 패널
+
+```json
+{
+  "preset": "double",
+  "height": 65,
+  "layout": {"cols": 2, "tags": true},
+  "panels": [
+    {"x": "Time (ns)", "y": "PL (a.u.)", "series": [{"data": "decay.csv", "x": "Time", "y": "PL"}]},
+    {"x": "2\\theta (\\degree)", "y": "Intensity", "series": [{"data": "spectrum.csv"}]}
+  ],
+  "output": "out/two.png"
+}
+```
+
+`layout`에는 `rows`, `cols`, `hgap`, `vgap`, `share_x`, `share_y`, `tags`가 있다. `row`, `col`, `rowspan`, `colspan`으로 패널을 직접 놓는다.
+
+### 크기와 모양
+
+| `preset` | 크기 | 글자 |
+|---|---|---|
+| `single`(기본) | 폭 85 mm | 7 pt |
+| `double` | 폭 178 mm | 7 pt |
+| `square` | 85 × 85 mm | 7 pt |
+| `slide` | 254 × 143 mm | 16 pt |
+
+`width`, `height`, `unit`, `dpi`는 프리셋보다 우선한다. `style`에는 `font`, `font_size`, `line_width`, `marker_size`, `axis_width`, `tick_length`, `tick_direction`, `frame`(`"open"`), `mirror_ticks`, `minor_ticks`, `grid`, `background`, `palette`가 있다. 색 묶음은 `okabe-ito`, `tol-bright`, `tol-muted`, `classic`, `grayscale`, `viridis`, `plasma`, `inferno`, `coolwarm`이거나 색 목록이다.
+
+`legend`는 위치(`"best"`, `"top-left"`, `"outside-right"` 등)나 `false`다. 기본은 가장 빈 구석이고, 빈 구석이 없으면 y축을 늘려 자리를 만든다.
+
+## 피팅
+
+```json
+{
+  "data": "spectrum.csv",
+  "model": "2 gaussian + linear",
+  "range": [13, 16],
+  "params": {"gaussian1_center": {"init": 14.1, "min": 14, "max": 14.2}},
+  "output": "out/fit.png"
+}
+```
+
+![기울어진 배경 위의 가우시안 두 개와 잔차](docs/fit.png)
+
+`output`을 주면 데이터, 피팅 곡선, 성분, 잔차를 그린다. 시작값은 자동으로 추정하므로 `params`는 없어도 된다. 매개변수에는 시작값을 적거나 `init`, `min`, `max`, `fixed`를 가진 객체를 적는다.
+
+| 모델 | 매개변수 |
+|---|---|
+| `constant`, `linear`, `poly2`, `poly3`, … | `c`; `intercept`, `slope`; 다항식 계수 |
+| `gaussian` | `height`, `center`, `fwhm` |
+| `lorentzian` | `height`, `center`, `fwhm` |
+| `pseudo_voigt` | `height`, `center`, `fwhm`, `eta` |
+| `exp_decay` | `y0`, `amplitude`, `tau` |
+| `biexp_decay` | `y0`, `a1`, `tau1`, `a2`, `tau2` |
+| `stretched_exp` | `y0`, `amplitude`, `tau`, `beta` |
+| `power_law` | `amplitude`, `exponent` |
+| `logistic` | `bottom`, `top`, `x0`, `k` |
+| `hill` | `vmax`, `k`, `n` |
+| `sine` | `y0`, `amplitude`, `frequency`, `phase` |
+| `expr` | `expr`에 쓴 식의 이름들 |
+
+모델은 `+`로 더하고 앞에 숫자를 붙여 반복한다: `"2 lorentzian + constant"`. 이때 매개변수 이름은 `lorentzian2_center`처럼 성분 이름이 붙는다. `nungeum models "2 lorentzian + constant"`로 이름을 볼 수 있다.
+
+직접 쓴 식:
+
+```json
+{
+  "data": "decay.csv",
+  "y": "PL",
+  "model": "expr",
+  "expr": "A*exp(-(x/tau)^b) + c",
+  "params": {"A": 1, "tau": 20, "b": {"init": 1, "fixed": true}, "c": 0}
+}
+```
+
+`yerr`에 1σ 불확도 열을 적으면 가중 피팅을 한다. 오차는 환산 카이제곱으로 보정하며, `absolute_sigma`가 `true`면 보정하지 않는다. `predict`에 x 값을 주면 그 점의 피팅값을 돌려준다.
+
+### 결과 읽기
+
+`nungeum fit '{"data": "examples/decay.csv", "y": "PL", "yerr": "err", "model": "exp_decay"}'`의 답을 줄인 것이다.
+
+```text
+"converged": true,
+"params": {
+  "tau": {"value": 21.37355626, "stderr": 0.2676, "ci95": [20.837783, 21.909329]}, …
+},
+"derived": {"half_life": {"value": 14.81502, "stderr": 0.1855}},
+"stats": {"reduced_chi2": 0.78915152, "r2": 0.9982986061, …},
+"warnings": []
+```
+
+- `converged`는 반드시 `true`여야 한다.
+- `stderr`는 표준오차 1배, `ci95`는 95% 신뢰구간이다.
+- `warnings`는 숫자를 의심할 이유다. 결과와 함께 전한다.
+- R²가 높다고 모델이 맞는 것은 아니다. 잔차를 본다.
+
+## 피크와 넓이
+
+```json
+{
+  "data": "spectrum.csv",
+  "steps": [{"op": "baseline"}, {"op": "smooth", "window": 9}],
+  "options": {"min_prominence": 200}
+}
+```
+
+`peaks`는 위치, 높이, 돌출도, 돌출도 절반에서의 폭을 돌려준다. `min_prominence`가 없으면 피크 주변의 잡음과 요동에서 문턱값을 정한다. 이 기본값은 가짜 피크를 줄이는 쪽이라 약한 피크를 놓칠 수 있고, 몇 개를 뺐는지 보고에 적는다. 다른 옵션은 `min_height`, `min_distance`, `max_peaks`, `valleys`다.
+
+`integrate`는 `ranges`에 `[시작, 끝]` 구간 목록을 받아 사다리꼴 공식으로 적분한다.
+
+## 데이터 처리 단계
+
+시리즈에서는 `transform`, `fit`·`peaks`·`integrate`·`transform`에서는 `steps`에 적는다. 적은 순서대로 실행한다.
+
+| `op` | 하는 일 | 옵션 |
+|---|---|---|
+| `crop` | x 구간만 남기기 | `min`, `max` |
+| `filter` | 조건에 맞는 행만 남기기 | `expr` |
+| `compute` | 식으로 새 열 만들기 | `expr`, `as`, `unit` |
+| `scale` | 곱하고 더하기 | `factor`, `offset` |
+| `smooth` | Savitzky–Golay, 이동 평균, 중앙값 | `method`, `window`, `order` |
+| `baseline` | 배경 빼기 | `method`(`als`, `polynomial`, `linear`, `constant`), `lambda`, `p`, `order`, `regions` |
+| `normalize` | 최댓값, 범위, 넓이, 합, 한 점의 값으로 정규화 | `method`, `at`, `range` |
+| `derivative` | 1차·2차 미분 | `order` |
+| `integrate` | 누적 적분 | |
+| `interpolate` | 고른 x 간격으로 바꾸기 | `method`, `n` 또는 `step` |
+| `sort`, `drop_missing` | 정렬, 빠진 값 버리기 | `by`, `columns` |
+
+```json
+{
+  "data": "iv.csv",
+  "steps": [
+    {"op": "compute", "expr": "Voltage * Light", "as": "Power", "unit": "mW/cm2"},
+    {"op": "filter", "expr": "Power > 0"}
+  ],
+  "output": "out/power.csv"
+}
+```
+
+식 안에서 공백이나 기호가 있는 열 이름은 백틱으로 감싼다.
+
+## 보고와 오류
+
+`plot`은 크기, 데이터 파일과 SHA-256, 패널별 축·범례 위치·시리즈를 돌려준다. `points_outside_axes`는 축 범위에 가려진 점의 수다. `diagnostics`에는 고칠 것(`warning`)과 알아 둘 것(`info`)이 담긴다.
+
+| 대상 | 코드 |
+|---|---|
+| 글자 | `text_overlap`, `text_off_page`, `font_too_small`, `repeated_tick_labels`, `markup` |
+| 범례와 주석 | `legend_on_data`, `legend_too_big`, `no_legend`, `fit_text_on_data`, `annotation_on_data`, `annotation_outside` |
+| 데이터 | `gap_in_data`, `missing_values`, `log_nonpositive`, `series_not_visible`, `nothing_to_draw`, `empty_series`, `empty_panel` |
+| 모양 | `same_look`, `low_contrast`, `no_axis_label`, `unused_y2` |
+| 피팅 | `fit_warning` |
+
+오류도 JSON이며, 위치와 가능하면 제안을 함께 준다.
+
+```text
+{"error": {"code": "column_not_found",
+           "message": "no column named 'Lihgt'",
+           "hint": "did you mean 'Light'? available columns: Voltage, Light, Dark",
+           "at": "series[0].y"}}
+```
+
+종료 코드는 0 성공, 1 실패, 2 잘못된 요청이다.
+
+## 정확도
+
+**SciPy와 비교.** 합성 데이터로 피팅 6건(직선 위 가우시안 두 개, 상대·절대 오차를 쓴 가중 지수 감쇠, 유사 포크트, 로지스틱, 사인)을 `scipy.optimize.curve_fit`과 비교했다. 매개변수 차이는 표준오차의 1e-6배 이내, 표준오차 차이는 0.03% 이내였다.
+
+**실측 파일.**
+
+- 태양전지 J-V 스캔 4개: 단락 전류, 개방 전압, 최대 전력이 장비가 파일에 적은 값과 0.2% 안에서 맞았다.
+- XRD 스캔 4개: 다른 분석 프로그램이 찾은 피크 50개 중 43개를 기본 문턱값으로 0.05° 안에서 찾았다. 나머지는 대부분 약한 피크다.
+- 발광 스펙트럼, 온도 기록, 프랑크-헤르츠, NMR 스펙트럼은 읽고 그리는 것까지 확인했다. 비교할 기준값은 없었다.
+
+0.1.0은 초기 버전이다. 중요한 결과는 다른 프로그램으로도 확인한다.
+
+## 한계
+
+- 등고선, 히트맵, 3D 그림이 없다.
+- Excel 파일을 읽지 못한다. CSV로 내보내 쓴다.
+- 여러 데이터가 매개변수를 공유하는 피팅이 없다.
+- 대화형 화면이 없다.
+- 글자 배치는 내장된 Helvetica 폭으로 계산한다. 많이 다른 글꼴을 쓰면 보고뿐 아니라 그림도 확인한다.
+
+## 개발
 
 ```bash
 cargo test
 ```
 
-`examples/`의 데이터는 모두 합성한 것이다. 라이선스는 MIT.
+CI가 Linux, macOS, Windows에서 시험을 돌린다. `v*` 태그를 올리면 릴리스 압축 파일을 빌드하고 초안을 만든다.
+
+| 경로 | 내용 |
+|---|---|
+| `src/table.rs` | 파일 읽기 |
+| `src/ops.rs` | 데이터 처리, 피크, 넓이 |
+| `src/fit.rs` | 모델과 최소제곱 |
+| `src/plot/` | 배치, 그리기, 점검, PNG·PDF |
+| `src/api.rs` | 명령 |
+| `src/mcp.rs`, `src/main.rs` | MCP 서버, 명령줄 |
+| `src/guide.md` | 에이전트에게 보여 주는 안내 |
+
+문제는 [Issues](https://github.com/jongsu-king/nungeum/issues)에 알려 주면 된다. 읽기 문제는 재현되는 작은 파일이 가장 도움이 된다. 비공개 내용은 먼저 지운다.
+
+## 라이선스
+
+MIT. [LICENSE](LICENSE)를 본다. 릴리스 압축 파일의 `THIRD_PARTY_LICENSES.txt`에 포함된 크레이트의 라이선스가 있다.
