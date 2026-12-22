@@ -24,7 +24,7 @@ pub struct Tool {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "inspect",
-        about: "Read a data file and describe it: columns, units, ranges, ordering, first and last rows. Start here; it saves reading the file itself.",
+        about: "Read a data file (CSV, text, Excel, ODS) and describe it: columns, units, ranges, ordering, first and last rows. Start here; it saves reading the file itself.",
         schema: schema_of::<InspectReq>,
         read_only: true,
     },

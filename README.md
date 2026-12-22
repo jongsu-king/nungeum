@@ -128,6 +128,30 @@ When detection goes wrong, set the options by hand:
 }
 ```
 
+### Spreadsheets
+
+`.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` are read directly. The table is looked for among titles, settings and summary rows, on the first visible sheet with at least two columns of numbers. Choose it yourself with `sheet` (name or number) and `range` (`"A4:D29"`, `"B:D"` or `"4:29"`, header included):
+
+```json
+{
+  "data": {"file": "jv.xlsx", "sheet": "JV", "range": "A4:D29"},
+  "series": [{"x": "Voltage", "y": "J", "label": "Film A"}],
+  "output": "out/jv.png"
+}
+```
+
+```bash
+nungeum inspect examples/jv.xlsx --sheet JV
+```
+
+- `format` in the answer gives the sheet and cells used. `notes` lists the other sheets and tables, and rows below the table that were left out. Check both before using the numbers.
+- When column names repeat under titles such as "Film A" and "Film B", the title is put in front: `Film A J`, `Film B J`.
+- Formulas are read by their last saved value. A formula written by a program and never calculated has none; the notes say so.
+- A date column stays as text, and a column with the seconds since the first row is added. Clock times and durations become seconds.
+- Workbooks with a password are not read.
+
+### Other sources
+
 Data can also be given in the request: `{"columns": {"x": [1, 2, 3], "y": [2.1, 3.9, 6.2]}}`, or as arrays directly in a series. `null` is a missing value. Several files get names: `{"light": "a.csv", "dark": "b.csv"}`, used as `"data": "light"` in a series.
 
 ## Figures
@@ -355,6 +379,7 @@ Exit status: 0 done, 1 failed, 2 bad request.
 
 **On real files.**
 
+- 36 workbooks (measurements, course data, equipment lists): 2.7 million numeric cells were identical to those read by openpyxl. Which rows belong to the table is a judgement, so check `range`.
 - Four solar-cell J-V scans: short-circuit current, open-circuit voltage and maximum power agreed with the values written by the instrument to within 0.2%.
 - Four X-ray diffraction scans: 43 of 50 peaks found by a separate analysis program were matched to within 0.05° with the default threshold. Weak peaks account for most of the rest.
 - Emission spectra, a temperature log, a Franck-Hertz sweep and an NMR spectrum were read and drawn, without reference values to compare.
@@ -364,7 +389,8 @@ This is an early release. Check important results with a second program.
 ## Limits
 
 - No contour plots, heat maps or 3D.
-- No Excel files; export the sheet as CSV.
+- Spreadsheets are read, not written; results are saved as CSV.
+- `.xlsb` files are read by the same library but were not tested here.
 - No fit with parameters shared across datasets.
 - No interactive window.
 - Text layout is computed from built-in Helvetica widths. With a very different font, check the picture as well as the report.
@@ -379,7 +405,7 @@ CI runs the tests on Linux, macOS and Windows. Pushing a tag `v*` builds the rel
 
 | Path | Contents |
 |---|---|
-| `src/table.rs` | Reading files |
+| `src/table.rs`, `src/sheet.rs` | Reading text files, spreadsheets |
 | `src/ops.rs` | Data steps, peaks, areas |
 | `src/fit.rs` | Models and least squares |
 | `src/plot/` | Layout, drawing, checks, PNG and PDF |

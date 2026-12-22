@@ -175,3 +175,34 @@ fn axes_that_both_start_at_zero_are_fine() {
     let r = ok("plot", json!({"x": {"label": "x", "min": 0, "max": 1.2}, "y": {"label": "y", "min": 0, "max": 25}, "series": [{"x": [0, 1], "y": [3, 20]}]}));
     assert_eq!(r["ok"], true, "{r}");
 }
+
+#[test]
+fn spreadsheet_with_titles_and_two_samples() {
+    let r = ok("inspect", json!({"data": "examples/jv.xlsx"}));
+    assert_eq!(r["format"]["sheet"], "JV");
+    assert_eq!(r["format"]["range"], "A4:D29");
+    let names: Vec<&str> = r["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Film A Voltage", "Film A J", "Film B Voltage", "Film B J"]);
+    assert!(r["notes"].to_string().contains("Notes") && r["notes"].to_string().contains("Maximum"), "{r}");
+    let r = ok("inspect", json!({"data": {"file": "examples/jv.xlsx", "sheet": 2, "range": "C4:D10"}}));
+    assert_eq!((r["rows"].as_u64(), r["columns"][1]["name"].as_str()), (Some(6), Some("J")));
+    let e = err("inspect", json!({"data": {"file": "examples/jv.xlsx", "sheet": "JB"}}));
+    assert!(e.hint.as_deref().unwrap().contains("'JV'"), "{e:?}");
+    let e = err("inspect", json!({"data": {"file": "examples/iv.csv", "range": "A1:B9"}}));
+    assert_eq!(e.code, "spec");
+}
+
+#[test]
+fn formulas_without_values_are_reported() {
+    let r = ok("inspect", json!({"data": "tests/data/formulas.xlsx"}));
+    assert!(r["notes"].to_string().contains("5 formula cell(s)"), "{r}");
+}
+
+#[test]
+fn old_and_open_spreadsheet_formats() {
+    for (f, kind) in [("dates.xls", "xls"), ("dates.ods", "ods")] {
+        let r = ok("inspect", json!({"data": format!("tests/data/{f}")}));
+        assert_eq!(r["format"]["type"], kind);
+        assert_eq!(r["preview"]["head"][1], json!(["2026-12-22 10:00:10", 0.1, 1.33333, 10.0]), "{r}");
+    }
+}

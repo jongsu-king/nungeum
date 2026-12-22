@@ -1,0 +1,10 @@
+{
+  "data": {"file": "jv.xlsx", "sheet": "JV"},
+  "x": {"label": "Voltage (V)"},
+  "y": {"label": "Current density (mA cm^{-2})", "min": 0, "max": 25},
+  "series": [
+    {"x": "Film A Voltage", "y": "Film A J", "label": "Film A"},
+    {"x": "Film B Voltage", "y": "Film B J", "label": "Film B"}
+  ],
+  "output": "out/jv.png"
+}

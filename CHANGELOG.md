@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reads spreadsheets: `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`. The table is found among titles, settings and summary rows; `sheet` and `range` choose it by hand.
+- `inspect` takes `--sheet` and `--range`.
+
 ## 0.1.1 - 2026-12-22
 
 - Tick labels at a corner where both axes start at zero are no longer reported as overlapping.

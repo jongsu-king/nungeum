@@ -7,4 +7,5 @@ pub mod mcp;
 pub mod num;
 pub mod ops;
 pub mod plot;
+pub mod sheet;
 pub mod table;

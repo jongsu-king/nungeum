@@ -1,6 +1,8 @@
 //! Tables: reading delimited text exactly once and correctly, without the
 //! caller having to say what the delimiter, header or encoding is.
 //!
+//! Spreadsheets are read by `sheet`.
+//!
 //! Instrument exports are messy (metadata blocks, a units row, UTF-16, decimal
 //! commas), and an agent cannot look at the file the way a person does. So the
 //! reader works the layout out from the data block at the end of the file and
@@ -50,8 +52,19 @@ impl Column {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct FormatInfo {
+    /// Type of spreadsheet.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub delimiter: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    /// Cells the table was read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub encoding: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub decimal: String,
     /// 1-based line number of the first data row.
     pub data_start_line: usize,
@@ -69,7 +82,15 @@ pub struct Table {
     pub format: FormatInfo,
 }
 
-/// How to read a delimited text file. Everything is optional: the layout is
+/// A sheet by name or by its number, counted from 1.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, expecting = "a sheet name or a sheet number (from 1)")]
+pub enum SheetRef {
+    Number(usize),
+    Name(String),
+}
+
+/// How to read a data file. Everything is optional: the layout is
 /// detected, and these override the detection.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +113,12 @@ pub struct ReadOptions {
     /// Column names to use instead of the ones in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<Vec<String>>,
+    /// Sheet of a spreadsheet, by name or number (from 1). Default: the first with a table of numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetRef>,
+    /// Cells of a spreadsheet to read, header included: `"A9:M282"`, `"B:D"` or `"9:282"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
 }
 
 impl Table {
@@ -295,9 +322,11 @@ pub fn read_file(path: &Path, opts: &ReadOptions) -> Result<Table> {
         }
         err
     })?;
-    if bytes.len() >= 4 && (&bytes[..4] == b"PK\x03\x04" || bytes[..4] == [0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err(NgError::new("data", format!("'{shown}' is a spreadsheet or archive, not delimited text"))
-            .hint("export the sheet as CSV first; reading .xlsx directly is not supported yet"));
+    if crate::sheet::is_container(&bytes) {
+        return crate::sheet::read_workbook(&bytes, &shown, opts);
+    }
+    if opts.sheet.is_some() || opts.range.is_some() {
+        return Err(NgError::new("spec", format!("`sheet` and `range` apply to spreadsheets, and '{shown}' is a text file")).hint("use `skip_rows` and `names`"));
     }
     let (text, encoding) = decode(&bytes);
     let mut t = parse_text(&text, opts)?;
@@ -400,7 +429,7 @@ fn split_line(line: &str, d: Delim) -> Vec<String> {
 const MISSING: &[&str] = &["", "nan", "na", "n/a", "null", "none", "--", "-", "#n/a", "#div/0!", "#value!"];
 
 /// `Some(NaN)` for a missing-value marker, `None` when the field is not a number.
-fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
+pub(crate) fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
     let t = s.trim();
     if MISSING.contains(&t.to_lowercase().as_str()) {
         return Some(f64::NAN);
@@ -431,7 +460,7 @@ fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
     None
 }
 
-fn is_missing(s: &str) -> bool {
+pub(crate) fn is_missing(s: &str) -> bool {
     MISSING.contains(&s.trim().to_lowercase().as_str())
 }
 
@@ -459,7 +488,7 @@ pub fn split_unit(header: &str) -> (String, Option<String>) {
     (h.to_string(), None)
 }
 
-fn strip_unit_brackets(u: &str) -> String {
+pub(crate) fn strip_unit_brackets(u: &str) -> String {
     let t = u.trim();
     let inner = if (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']')) {
         &t[1..t.len() - 1]
@@ -467,6 +496,26 @@ fn strip_unit_brackets(u: &str) -> String {
         t
     };
     inner.trim().to_string()
+}
+
+/// Name the unnamed columns and tell duplicates apart.
+pub(crate) fn unique_names(names: &mut [String], notes: &mut Vec<String>) {
+    for (j, n) in names.iter_mut().enumerate() {
+        if n.trim().is_empty() {
+            *n = format!("c{}", j + 1);
+        }
+    }
+    for j in 0..names.len() {
+        let mut k = 2;
+        let base = names[j].clone();
+        while names[..j].contains(&names[j]) {
+            names[j] = format!("{base}_{k}");
+            k += 1;
+        }
+        if names[j] != base {
+            notes.push(format!("duplicate column name '{base}' renamed to '{}'", names[j]));
+        }
+    }
 }
 
 struct Line<'a> {
@@ -761,23 +810,7 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
         names = given.clone();
         raws = given.clone();
     }
-    // Empty and duplicate names.
-    for j in 0..ncol {
-        if names[j].trim().is_empty() {
-            names[j] = format!("c{}", j + 1);
-        }
-    }
-    for j in 0..ncol {
-        let mut k = 2;
-        let base = names[j].clone();
-        while names[..j].contains(&names[j]) {
-            names[j] = format!("{base}_{k}");
-            k += 1;
-        }
-        if names[j] != base {
-            t.notes.push(format!("duplicate column name '{base}' renamed to '{}'", names[j]));
-        }
-    }
+    unique_names(&mut names, &mut t.notes);
 
     // --- rows.
     let mut cells: Vec<Vec<String>> = vec![Vec::new(); ncol];
@@ -831,6 +864,7 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
         decimal: if decimal_comma { ",".into() } else { ".".into() },
         data_start_line,
         header_lines: header_block.len(),
+        ..Default::default()
     };
     Ok(t)
 }
@@ -912,7 +946,7 @@ fn parse_jcamp(content: &str) -> Result<Table> {
         t.columns.push(Column { name: name.into(), raw: name.into(), unit, data: ColData::Num(data) });
     }
     t.meta = rec.iter().filter(|r| !std::ptr::eq(*r, block)).filter(|r| r.0 != "END").map(|r| format!("{} = {}", r.0, r.1.lines().next().unwrap_or(""))).collect();
-    t.format = FormatInfo { delimiter: "jcamp-dx".into(), encoding: String::new(), decimal: ".".into(), data_start_line: 1, header_lines: 0 };
+    t.format = FormatInfo { delimiter: "jcamp-dx".into(), encoding: String::new(), decimal: ".".into(), data_start_line: 1, header_lines: 0, ..Default::default() };
     Ok(t)
 }
 
@@ -1037,7 +1071,7 @@ fn looks_decimal_comma(tail: &[&Line], delim: Delim) -> bool {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DataSpec {
-    /// Path to a delimited text file (CSV, TSV, whitespace separated).
+    /// Path to a text file (CSV, TSV, whitespace separated) or a spreadsheet (.xlsx, .xlsm, .xlsb, .xls, .ods).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// Inline data: column name → array of numbers (null = missing) or strings.
@@ -1055,6 +1089,12 @@ pub struct DataSpec {
     pub decimal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<Vec<String>>,
+    /// Sheet of a spreadsheet, by name or number (from 1). Default: the first with a table of numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetRef>,
+    /// Cells of a spreadsheet to read, header included: `"A9:M282"`, `"B:D"` or `"9:282"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
 }
 
 impl DataSpec {
@@ -1079,6 +1119,8 @@ impl DataSpec {
             comment: self.comment.clone(),
             decimal: self.decimal.clone(),
             names: self.names.clone(),
+            sheet: self.sheet.clone(),
+            range: self.range.clone(),
         }
     }
 
@@ -1192,7 +1234,7 @@ pub fn summarize(t: &Table, preview_rows: usize) -> Value {
     if let Some(x) = suggested_x {
         out.insert("suggested_x".into(), json!(x));
     }
-    if !t.format.delimiter.is_empty() {
+    if t.format.data_start_line > 0 {
         out.insert("format".into(), serde_json::to_value(&t.format).unwrap());
     }
     if !t.meta.is_empty() {

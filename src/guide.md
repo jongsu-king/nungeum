@@ -24,6 +24,8 @@ Axis labels default to the column name and unit. `output` can be a list: ["iv.pn
   "output": ["jv.png", "jv.pdf"]
 }
 
+Spreadsheet (.xlsx, .xls, .ods): "data": {"file": "book.xlsx", "sheet": "JV", "range": "A4:D29"}. `sheet` and `range` are optional; `inspect` shows what was read, and its `notes` name the other sheets and tables. One file, several sheets: "data": {"a": {"file": "book.xlsx", "sheet": "A"}, "b": {"file": "book.xlsx", "sheet": "B"}}.
+
 Inline data: "data": {"columns": {"x": [1, 2, 3], "y": [2.1, 3.9, 6.2]}}, or arrays directly in a series: {"x": [1, 2], "y": [3, 4]}.
 
 ## Series

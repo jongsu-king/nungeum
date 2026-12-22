@@ -167,7 +167,7 @@ pub struct DataStore<'a> {
     pub sources: Vec<Value>,
 }
 
-const SOURCE_KEYS: &[&str] = &["file", "columns", "delimiter", "header", "skip_rows", "comment", "decimal", "names"];
+const SOURCE_KEYS: &[&str] = &["file", "columns", "delimiter", "header", "skip_rows", "comment", "decimal", "names", "sheet", "range"];
 
 impl<'a> DataStore<'a> {
     pub fn new(spec: &FigureSpec, base: Option<&'a Path>) -> Result<DataStore<'a>> {

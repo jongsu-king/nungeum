@@ -27,6 +27,12 @@ enum Cmd {
         file: String,
         #[arg(long)]
         preview: Option<usize>,
+        /// Sheet of a spreadsheet, by name or number.
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Cells of a spreadsheet, such as A9:M282.
+        #[arg(long)]
+        range: Option<String>,
     },
     /// Draw a figure.
     Plot {
@@ -74,9 +80,16 @@ fn run(cmd: Cmd) -> Result<Value> {
         Ok(api::call(tool, v, base.as_deref(), false)?.json)
     };
     match cmd {
-        Cmd::Inspect { file, preview } => {
+        Cmd::Inspect { file, preview, sheet, range } => {
             let mut m = Map::new();
-            m.insert("data".into(), json!(file));
+            let mut data = json!({"file": file});
+            if let Some(s) = sheet {
+                data["sheet"] = s.parse::<usize>().map(|n| json!(n)).unwrap_or(json!(s));
+            }
+            if let Some(r) = range {
+                data["range"] = json!(r);
+            }
+            m.insert("data".into(), data);
             if let Some(p) = preview {
                 m.insert("preview".into(), json!(p));
             }
