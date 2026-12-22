@@ -171,8 +171,9 @@ nungeum inspect examples/jv.xlsx --sheet JV
 | `histogram` | 히스토그램 | `x`, `bins`, `density` |
 | `function` | x에 대한 식 | `expr`, `range` |
 | `heatmap` | 색으로 채운 칸과 색 막대 | `x`, `y`, `z`, `colormap` |
+| `contour` | 등고선과 그 사이를 채운 띠 | `x`, `y`, `z`, `levels` |
 
-`heatmap`을 뺀 모든 시리즈에 `label`, `color`, `line_width`, `opacity`, `axis`(`"y2"`는 오른쪽 축), `scale`, `offset`(스펙트럼 쌓기), `transform`([데이터 처리 단계](#데이터-처리-단계))을 쓸 수 있다.
+`heatmap`과 `contour`를 뺀 모든 시리즈에 `label`, `color`, `line_width`, `opacity`, `axis`(`"y2"`는 오른쪽 축), `scale`, `offset`(스펙트럼 쌓기), `transform`([데이터 처리 단계](#데이터-처리-단계))을 쓸 수 있다.
 
 ### 히트맵
 
@@ -202,8 +203,31 @@ nungeum inspect examples/jv.xlsx --sheet JV
 - `colormap`은 `viridis`(기본), `plasma`, `inferno`, `grayscale`, `coolwarm`이다. 뒤에 `-r`을 붙이면 뒤집고, 색 목록을 직접 줄 수도 있다. `coolwarm`은 값에 양수와 음수가 섞여 있으면 0을 가운데에 둔다.
 - `show_values`는 칸마다 값을 적는다. `colorbar: false`는 색 막대를 뺀다.
 - 위치가 글자면 항목 축이 된다. 간격이 고르지 않으면 점 사이 가운데에서 칸이 만난다. 빈 칸은 비워 두고, 같은 자리에 값이 여럿이면 평균을 쓰며 보고에 적는다.
-- 보간은 하지 않는다. 격자를 이루지 않는 점들은 경고한다.
+- 격자를 이루지 않는 점들은 경고한다. `interpolate: true`면 점 사이를 채운다.
 - 위에 선, 점, 주석을 겹쳐 그릴 수 있다.
+
+### 등고선
+
+![값을 적은 등고선과 흩어진 점으로 그린 등고선](docs/contour.png)
+
+*[examples/contour.json](examples/contour.json), 합성 데이터*
+
+```json
+{
+  "data": "process.csv",
+  "series": [
+    {"type": "contour", "x": "Temperature", "y": "Time", "z": "PCE", "levels": [5, 10, 15, 20], "level_labels": true},
+    {"type": "scatter", "x": "Temperature", "y": "Time", "color": "black", "marker_size": 1.6}
+  ],
+  "output": "out/window.png"
+}
+```
+
+- `contour`는 히트맵과 같은 데이터, `z` 눈금, `colormap`을 쓴다. `heatmap`에 `levels`를 주면 칸 위에 등고선을 겹친다.
+- `levels`는 대략의 선 개수(기본 8)나 값 목록이다. `level_labels`는 선 위에 값을 적는다.
+- 선 모양은 `color`, `line_width`, `dash`로 정한다. `line_width: 0`이면 띠만, `"fill": "none"`이면 선만 남는다. `color`가 없으면 선마다 검정과 흰색 중 잘 보이는 쪽을 쓴다.
+- 격자를 이루지 않는 점은 삼각형(들로네)으로 이어 선형 보간하고, 점들 바깥은 그리지 않는다. 격자의 빈 자리는 `interpolate`가 `true`일 때만 채운다.
+- 보고에는 값마다 선이 몇 개인지, 그중 닫힌 선이 몇 개인지 적는다.
 
 ### 축
 
@@ -435,6 +459,8 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 **전역 피팅과 SciPy 비교.** 합성 데이터 6건(데이터 2~6개)이 `scipy.optimize.least_squares`와 맞았다. 매개변수 차이는 표준오차의 1e-5배 이내, 표준오차 차이는 0.04% 이내였다. 공유가 옳은 경우를 400번 모의했을 때 `p`가 0.05보다 작은 비율은 5%였다.
 
+**등고선과 matplotlib·SciPy 비교.** 합성 격자 4가지(안장점, 빠진 값, 로그 축)에서 선의 개수가 contourpy와 같고 위치도 파일의 반올림 범위에서 같았다. 채운 넓이의 차이는 패널의 1e-4 이내였다. 보간한 값은 `rescale=True`로 부른 `scipy.interpolate.griddata`와 색으로 구분할 수 있는 범위에서 같았다.
+
 **실측 파일.**
 
 - 엑셀 파일 36개(측정값, 수업 자료, 장비 목록): 숫자 셀 270만 개가 openpyxl로 읽은 값과 같았다. 어느 행까지 표로 볼지는 판단이므로 `range`를 확인한다.
@@ -446,8 +472,8 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 ## 한계
 
-- 등고선과 3D 그림이 없고, 흩어진 점을 격자로 보간하지 않는다.
-- 히트맵은 패널마다 하나만 그린다.
+- 3D 그림이 없다.
+- 히트맵이나 등고선은 패널마다 하나만 그린다. 보간은 선형이고 매끄럽게 다듬지 않는다.
 - 엑셀은 읽기만 하고, 결과는 CSV로 저장한다.
 - `.xlsb`는 같은 라이브러리로 읽지만 시험해 보지 않았다.
 - 대화형 화면이 없다.

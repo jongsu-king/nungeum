@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Contours: series type `contour`, filled or as lines, with values on the lines; `levels` draws contour lines over a `heatmap`.
+- `interpolate` fills the space between scattered points of a heat map. Contours do this by themselves.
 - Global fits: `fit` takes several `datasets` and the names of `shared` parameters, and tests whether sharing is justified.
 
 ## 0.3.0 - 2026-12-22

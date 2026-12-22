@@ -169,8 +169,9 @@ Data can also be given in the request: `{"columns": {"x": [1, 2, 3], "y": [2.1, 
 | `histogram` | Histogram | `x`, `bins`, `density` |
 | `function` | Curve from a formula in x | `expr`, `range` |
 | `heatmap` | Colored cells with a color bar | `x`, `y`, `z`, `colormap` |
+| `contour` | Contour lines and the bands between them | `x`, `y`, `z`, `levels` |
 
-All series except `heatmap` accept `label`, `color`, `line_width`, `opacity`, `axis` (`"y2"` for a second y axis), `scale`, `offset` (for stacked spectra) and `transform` ([data steps](#data-steps)).
+All series except `heatmap` and `contour` accept `label`, `color`, `line_width`, `opacity`, `axis` (`"y2"` for a second y axis), `scale`, `offset` (for stacked spectra) and `transform` ([data steps](#data-steps)).
 
 ### Heat maps
 
@@ -200,8 +201,31 @@ The values can come in three forms:
 - `colormap` is `viridis` (default), `plasma`, `inferno`, `grayscale` or `coolwarm`, reversed with `-r`, or a list of colors. `coolwarm` is centered on zero when the values have both signs.
 - `show_values` writes the number into each cell. `colorbar: false` leaves out the bar.
 - Text positions become categories. Cells of an uneven grid meet halfway between points. Empty cells stay blank, and values at the same point are averaged; the report says so.
-- Nothing is interpolated: scattered points that do not form a grid give a warning.
+- Points that do not form a grid give a warning. `interpolate: true` fills the space between them.
 - Lines, points and annotations can be drawn on top.
+
+### Contours
+
+![A filled contour with labels, and one from scattered points](docs/contour.png)
+
+*[examples/contour.json](examples/contour.json), synthetic data*
+
+```json
+{
+  "data": "process.csv",
+  "series": [
+    {"type": "contour", "x": "Temperature", "y": "Time", "z": "PCE", "levels": [5, 10, 15, 20], "level_labels": true},
+    {"type": "scatter", "x": "Temperature", "y": "Time", "color": "black", "marker_size": 1.6}
+  ],
+  "output": "out/window.png"
+}
+```
+
+- `contour` takes the same data, `z` scale and `colormap` as a heat map. `levels` on a `heatmap` draws contour lines over its cells.
+- `levels` is about how many lines (default 8), or a list of values. `level_labels` writes the values on the lines.
+- `color`, `line_width` and `dash` set the lines; `line_width: 0` leaves only the bands, and `"fill": "none"` only the lines. Without `color`, each line is black or white, whichever shows better.
+- Points that do not form a grid are joined to triangles (Delaunay) with linear interpolation, and nothing is drawn outside them. On a grid, a gap stays blank unless `interpolate` is `true`.
+- The report lists each level with its number of lines and how many of them are closed.
 
 ### Axes
 
@@ -433,6 +457,8 @@ Exit status: 0 done, 1 failed, 2 bad request.
 
 **Global fits against SciPy.** Six synthetic cases (2 to 6 datasets) agreed with `scipy.optimize.least_squares`: parameters within 1e-5 standard errors, standard errors within 0.04%. In 400 simulated cases where sharing was correct, `p` fell below 0.05 in 5% of them.
 
+**Contours against matplotlib and SciPy.** On four synthetic grids (saddles, missing values, log axes) the lines were as many as those of contourpy and lay on them to the rounding of the file, and the filled areas agreed to 1e-4 of the panel. Interpolated values matched `scipy.interpolate.griddata` with `rescale=True` to the resolution of the colors.
+
 **On real files.**
 
 - 36 workbooks (measurements, course data, equipment lists): 2.7 million numeric cells were identical to those read by openpyxl. Which rows belong to the table is a judgement, so check `range`.
@@ -444,8 +470,8 @@ This is an early release. Check important results with a second program.
 
 ## Limits
 
-- No contour plots or 3D, and no interpolation of scattered points onto a grid.
-- One heat map per panel.
+- No 3D plots.
+- One heat map or contour per panel. Interpolation is linear, not smoothed.
 - Spreadsheets are read, not written; results are saved as CSV.
 - `.xlsb` files are read by the same library but were not tested here.
 - No interactive window.

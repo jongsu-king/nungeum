@@ -216,6 +216,22 @@ pub enum Dash {
     Pattern(Vec<f64>),
 }
 
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum LevelsSchema {
+    Count(u32),
+    Values(Vec<f64>),
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum InterpolateSchema {
+    On(bool),
+    Grid([u32; 2]),
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SeriesKind {
@@ -238,6 +254,8 @@ pub enum SeriesKind {
     Function,
     /// Colored cells: the value `z` on a grid of `x` and `y`, with a color bar.
     Heatmap,
+    /// Filled contours: `z` over `x` and `y`, interpolated between the points.
+    Contour,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
@@ -314,6 +332,19 @@ pub struct SeriesSpec {
     /// `false` leaves out the color bar of a `heatmap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colorbar: Option<bool>,
+    /// Contour lines of a `contour`, or drawn over a `heatmap`: about how many, or a list
+    /// of values. Their look: `color`, `line_width` (0 for none), `dash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<LevelsSchema>")]
+    pub levels: Option<Value>,
+    /// Write the value on the contour lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_labels: Option<bool>,
+    /// Join scattered points of a `heatmap` or `contour` by linear interpolation.
+    /// `[nx, ny]` sets the grid drawn for a heatmap (default 100 × 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<InterpolateSchema>")]
+    pub interpolate: Option<Value>,
     /// Write the value into each cell of a `heatmap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_values: Option<bool>,
@@ -350,7 +381,8 @@ pub struct SeriesSpec {
     /// 0 (invisible) to 1 (opaque).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
-    /// Fill color of bars, areas and bands. Default: the series color.
+    /// Fill color of bars, areas and bands. Default: the series color. `"none"` leaves
+    /// a `contour` unfilled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
     /// Which y axis the series belongs to.

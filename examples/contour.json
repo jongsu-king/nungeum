@@ -1,0 +1,20 @@
+{
+  "preset": "double",
+  "height": 70,
+  "layout": {"cols": 2, "tags": true},
+  "panels": [
+    {
+      "x": "Wavelength (nm)",
+      "y": {"label": "Time (ns)", "max": 60},
+      "z": "PL intensity (a.u.)",
+      "series": [{"type": "contour", "data": "map.csv", "x": "Wavelength", "z": "*", "levels": [0.05, 0.1, 0.2, 0.4, 0.6, 0.8], "level_labels": true}]
+    },
+    {
+      "series": [
+        {"type": "contour", "data": "process.csv", "x": "Temperature", "y": "Time", "z": "PCE", "colormap": "plasma", "levels": 10},
+        {"type": "scatter", "data": "process.csv", "x": "Temperature", "y": "Time", "color": "black", "marker_size": 1.6}
+      ]
+    }
+  ],
+  "output": ["out/contour.png", "out/contour.pdf", "out/contour.svg"]
+}

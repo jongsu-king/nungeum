@@ -371,16 +371,17 @@ pub struct SeriesCtx<'a> {
     pub style: &'a Style,
     pub palette: &'a [Rgba],
     pub xlog: bool,
+    pub ylog: bool,
     pub at: String,
 }
 
 pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, slot: &mut usize, diags: &mut Vec<Diag>, panel: usize) -> Result<RS> {
     let style = cx.style;
-    let is_map = ss.kind == SeriesKind::Heatmap;
+    let is_map = matches!(ss.kind, SeriesKind::Heatmap | SeriesKind::Contour);
     if !is_map {
-        for (n, set) in [("z", ss.z.is_some()), ("colormap", ss.colormap.is_some()), ("colorbar", ss.colorbar.is_some()), ("show_values", ss.show_values.is_some())] {
+        for (n, set) in [("z", ss.z.is_some()), ("colormap", ss.colormap.is_some()), ("colorbar", ss.colorbar.is_some()), ("show_values", ss.show_values.is_some()), ("levels", ss.levels.is_some()), ("level_labels", ss.level_labels.is_some()), ("interpolate", ss.interpolate.is_some())] {
             if set {
-                return Err(NgError::new("spec", format!("`{n}` belongs to a series of type \"heatmap\"")).at(n));
+                return Err(NgError::new("spec", format!("`{n}` belongs to a series of type \"heatmap\" or \"contour\"")).at(n));
             }
         }
     }
@@ -458,7 +459,7 @@ pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, sl
     }
 
     if is_map {
-        let r = super::heat::resolve(ss, store, diags, panel)?;
+        let r = super::heat::resolve(ss, store, cx, diags, panel)?;
         (rs.xlabel, rs.ylabel) = (r.xlabel, r.ylabel);
         rs.label = None; // names the color bar, not a legend entry
         rs.notes = r.map.notes.clone();

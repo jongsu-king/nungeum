@@ -1,6 +1,7 @@
 //! Figures: from a `FigureSpec` to a laid-out scene and a report about it.
 
 pub mod color;
+pub mod contour;
 pub mod heat;
 pub mod lint;
 pub mod render;
@@ -264,8 +265,8 @@ impl Panel {
         };
         let x = back(&self.x, (q.0 - self.r[0]) / (self.r[2] - self.r[0]));
         let y = back(&self.y, (self.r[3] - q.1) / (self.r[3] - self.r[1]));
-        let t = z.frac(m.value_at(x, y)?);
-        t.is_finite().then(|| color::sample_map(&m.cmap, t))
+        let v = m.value_at(x, y).filter(|v| z.frac(*v).is_finite() && m.look != heat::Look::Lines)?;
+        Some(m.color(v, z.lo, z.hi, &|v| z.frac(v)))
     }
     /// Pixel position of an annotation point.
     fn at(&self, x: f64, y: f64, c: Coords) -> (f64, f64) {
@@ -370,7 +371,7 @@ fn x_extent(rs: &[RS]) -> Ext {
     let mut e = Ext::new();
     for s in rs {
         if let Some(m) = &s.map {
-            m.xe.iter().for_each(|v| e.add(*v));
+            m.extent().0.iter().for_each(|v| e.add(*v));
             e.tight = true;
         }
         if let Some((_, r, _)) = &s.func {
@@ -407,7 +408,7 @@ fn y_extent(rs: &[RS], y2: bool, xa: &AxisSpec) -> Ext {
             e.zero = true;
         }
         if let Some(m) = &s.map {
-            m.ye.iter().for_each(|v| e.add(*v));
+            m.extent().1.iter().for_each(|v| e.add(*v));
             e.tight = true;
         }
         for (i, x) in s.x.iter().enumerate() {
@@ -633,7 +634,7 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
     let specs = panel_specs(spec)?;
     let (rows, cols) = resolve::grid_shape(spec, specs.len());
     let (mut st, cv) = resolve::resolve_style(spec, rows, cols)?;
-    if spec.style.as_ref().is_none_or(|s| s.tick_direction.is_none()) && specs.iter().flat_map(|p| &p.series).any(|s| s.kind == SeriesKind::Heatmap) {
+    if spec.style.as_ref().is_none_or(|s| s.tick_direction.is_none()) && specs.iter().flat_map(|p| &p.series).any(|s| matches!(s.kind, SeriesKind::Heatmap | SeriesKind::Contour)) {
         st.tick_out = true; // ticks inside would disappear against the colors
     }
     let lay = spec.layout.clone().unwrap_or_default();
@@ -645,13 +646,14 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
 
     for (pi, ps) in specs.iter().enumerate() {
         let at = if spec.panels.is_empty() { String::new() } else { format!("panels[{pi}].") };
-        let auto = ps.series.iter().filter(|s| s.color.is_none() && s.kind != SeriesKind::Heatmap).count();
+        let auto = ps.series.iter().filter(|s| s.color.is_none() && !matches!(s.kind, SeriesKind::Heatmap | SeriesKind::Contour)).count();
         let pal = color::palette(st.palette.as_ref(), auto).map_err(|e| e.at("style.palette"))?;
         let xspec = ps.x.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let ylog = ps.y.as_ref().is_some_and(|s| s.0.scale == Some(Scale::Log));
         let mut slot = 0;
         let mut rs = Vec::new();
         for (si, ss) in ps.series.iter().enumerate() {
-            let cx = SeriesCtx { style: &st, palette: &pal, xlog: xspec.scale == Some(Scale::Log), at: si.to_string() };
+            let cx = SeriesCtx { style: &st, palette: &pal, xlog: xspec.scale == Some(Scale::Log), ylog, at: si.to_string() };
             let r = resolve::resolve_series(ss, &mut store, &cx, &mut slot, &mut diags, pi).map_err(|mut e| {
                 let inner = e.at.take().map(|a| format!(".{a}")).unwrap_or_default();
                 e.at(format!("{at}series[{si}]{inner}"))
@@ -667,7 +669,7 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
         }
         let yspec = ps.y.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         if rs.iter().filter(|s| s.map.is_some()).count() > 1 {
-            return Err(NgError::new("spec", "a panel can hold one heatmap").hint("put each heatmap in its own entry of `panels`").at(format!("{at}series")));
+            return Err(NgError::new("spec", "a panel can hold one heatmap or contour").hint("to draw contour lines over a heatmap, give the heatmap `levels`; otherwise put each in its own entry of `panels`").at(format!("{at}series")));
         }
         for (i, s) in rs.iter_mut().enumerate() {
             if let Some(m) = &mut s.map {
@@ -706,6 +708,14 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
             y.spec.invert = Some(!y.spec.invert.unwrap_or(false));
         }
         let z = color_axis(ps.z.as_ref(), &rs, &x.spec, &y.spec, &at, &mut diags, pi)?;
+        if let (Some(z), Some((si, m))) = (&z, rs.iter_mut().enumerate().find_map(|(i, s)| s.map.as_mut().map(|m| (i, m)))) {
+            if let Some(c) = &m.contours {
+                m.levels = heat::levels(&c.want, z.lo, z.hi, z.log).map_err(|e| {
+                    let inner = e.at.clone().map(|a| format!(".{a}")).unwrap_or_default();
+                    e.at(format!("{at}series[{si}]{inner}"))
+                })?;
+            }
+        }
         for (name, a) in [("x", Some(&x)), ("y", Some(&y)), ("y2", y2.as_ref()), ("z", z.as_ref().filter(|_| map_has_bar(&rs)))] {
             let Some(a) = a else { continue };
             for w in text::parse_markup(&a.label).1 {
@@ -818,9 +828,13 @@ fn bridged_gap(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
 fn check_series(rs: &[RS], st: &Style, hidden_legend: bool, diags: &mut Vec<Diag>, pi: usize) {
     for (i, s) in rs.iter().enumerate() {
         if let Some(m) = &s.map {
+            if m.tri.is_some() {
+                continue;
+            }
+            let effect = if m.look == heat::Look::Cells { "the heatmap cells beside that gap are stretched across it" } else { "the contours are interpolated across that gap" };
             for (name, v, c) in [("x", &m.xs, &m.xcats), ("y", &m.ys, &m.ycats)] {
                 if let (None, Some((a, b))) = (c, bridged_gap(v, &vec![0.0; v.len()])) {
-                    diags.push(Diag::warn("gap_in_data", format!("there are no points between {name} = {} and {}; the heatmap cells beside that gap are stretched across it", sig(a, 6), sig(b, 6))).panel(pi));
+                    diags.push(Diag::warn("gap_in_data", format!("there are no points between {name} = {} and {}; {effect}", sig(a, 6), sig(b, 6))).panel(pi));
                 }
             }
             continue;
@@ -849,7 +863,7 @@ fn check_series(rs: &[RS], st: &Style, hidden_legend: bool, diags: &mut Vec<Diag
             }
         }
     }
-    let drawn = rs.iter().filter(|s| !matches!(s.kind, SeriesKind::Band | SeriesKind::Heatmap)).count();
+    let drawn = rs.iter().filter(|s| !matches!(s.kind, SeriesKind::Band | SeriesKind::Heatmap | SeriesKind::Contour)).count();
     if drawn > 1 && rs.iter().all(|s| s.label.is_none()) {
         diags.push(Diag::warn("no_legend", format!("{drawn} series but none has a `label`, so there is no legend to tell them apart")).panel(pi));
     }
@@ -1026,7 +1040,7 @@ fn map_has_bar(rs: &[RS]) -> bool {
 fn color_axis(spec: Option<&Short<AxisSpec>>, rs: &[RS], x: &AxisSpec, y: &AxisSpec, at: &str, diags: &mut Vec<Diag>, pi: usize) -> Result<Option<Ax>> {
     let Some(m) = rs.iter().find_map(|s| s.map.as_ref()) else {
         if spec.is_some() {
-            return Err(NgError::new("spec", "`z` is the color scale of a heatmap, and this panel has none").hint("add a series with \"type\": \"heatmap\"").at(format!("{at}z")));
+            return Err(NgError::new("spec", "`z` is the color scale of a heatmap or contour, and this panel has none").hint("add a series with \"type\": \"heatmap\"").at(format!("{at}z")));
         }
         return Ok(None);
     };
@@ -1182,9 +1196,154 @@ fn band_path(xs: &[f64], lo: &[f64], hi: &[f64], p: &Panel, y2: bool) -> String 
     pd.d
 }
 
+/// Report entry of the contour lines, and notes about them.
+#[derive(Default)]
+struct Drawn {
+    lines: Vec<Value>,
+    notes: Vec<String>,
+}
+
+/// Color of the contour line at a level.
+fn line_color(m: &heat::HeatMap, z: &Ax, level: f64) -> Rgba {
+    if let Some(c) = m.contours.as_ref().and_then(|c| c.color) {
+        return c;
+    }
+    let c = color::sample_map(&m.cmap, z.frac(level));
+    match m.look {
+        heat::Look::Lines => c,
+        _ if Rgba::BLACK.contrast(&c) >= Rgba::WHITE.contrast(&c) => Rgba::BLACK,
+        _ => Rgba::WHITE,
+    }
+}
+
+fn level_text(z: &Ax, levels: &[f64], v: f64) -> String {
+    if let Some(f) = z.spec.format.as_deref() {
+        return ticks::format_value(v, f).unwrap_or_default();
+    }
+    let big = levels.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if z.log || big >= 1e5 || big < 1e-3 {
+        let t = sig(v, 3);
+        return if t != 0.0 && !(1e-3..1e5).contains(&t.abs()) { ticks::fmt_sci(v, if (v / 10f64.powf(v.abs().log10().floor())).fract().abs() < 1e-6 { 0 } else { 1 }) } else { format!("{t}").replace('-', "−") };
+    }
+    // Enough decimals for every level to read exactly.
+    let d = (0..6).find(|d| levels.iter().all(|v| (v * 10f64.powi(*d) - (v * 10f64.powi(*d)).round()).abs() < 1e-6 * big * 10f64.powi(*d))).unwrap_or(6);
+    ticks::fmt_fixed(v, d as usize)
+}
+
+/// Fill between the contour lines, then the lines with their values.
+fn draw_contours(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &Style, diags: &mut Vec<Diag>) -> Drawn {
+    let mut out = Drawn::default();
+    let (Some(z), Some(c)) = (&p.z, &m.contours) else { return out };
+    let on = |v: f64| if z.log { if v > 0.0 { v.log10() } else { f64::NAN } } else { v };
+    let (mesh, bx, by) = m.mesh(&|x| p.px(x), &|y| p.py(y, false), &on, 0.8);
+    if (bx > 1 || by > 1) && m.look != heat::Look::Cells {
+        out.notes.push(format!("the grid is finer than the figure can show; blocks of {bx} × {by} points were averaged for drawing"));
+    }
+    if m.look == heat::Look::Bands {
+        // Each band covers everything above its lower level, so no gap can show between two bands.
+        for k in 0..=m.levels.len() {
+            let low = if k == 0 { f64::NEG_INFINITY } else { on(m.levels[k - 1]) };
+            let d = mesh.above(low).d;
+            if !d.is_empty() {
+                let v = if k == 0 { m.levels.first().map(|l| l.min(z.lo) - (z.hi - z.lo).abs()).unwrap_or(z.lo) } else { m.levels[k - 1] };
+                sc.items.push(Item::Path { d, stroke: None, fill: Some(m.color(v, z.lo, z.hi, &|v| z.frac(v))), clip: Some(pi) });
+            }
+        }
+    }
+    let width = c.width.unwrap_or(st.aw);
+    let size = 0.9 * st.fs;
+    let r = p.r;
+    let mut taken: Vec<[f64; 4]> = Vec::new();
+    let mut missing = Vec::new();
+    for v in &m.levels {
+        let lines = mesh.lines(on(*v));
+        let closed = lines.iter().filter(|l| contour::is_closed(l)).count();
+        out.lines.push(json!({"level": sig(*v, 6), "lines": lines.len(), "closed": closed}));
+        if lines.is_empty() {
+            missing.push(sig(*v, 6).to_string());
+        }
+        if width == 0.0 {
+            continue;
+        }
+        let color = line_color(m, z, *v);
+        let runs = text::parse_markup(&level_text(z, &m.levels, *v)).0;
+        let tw = text::width(&runs, size);
+        let mut d = PathData::new();
+        let mut draw = |q: &[(f64, f64)]| {
+            q.iter().enumerate().for_each(|(i, (x, y))| {
+                if i == 0 { d.move_to(*x, *y) } else { d.line_to(*x, *y) };
+            });
+        };
+        for line in &lines {
+            let s = contour::arc(line);
+            let len = s[s.len() - 1];
+            let half = 0.5 * tw + 0.25 * size;
+            // The straightest free stretch inside the axes; near the middle of the line if equal.
+            let mut best: Option<(f64, f64, TextItem)> = None;
+            if c.labels && len > 5.0 * half {
+                let n = ((len / 3.0) as usize).clamp(8, 200);
+                for k in 0..=n {
+                    let at = half + (len - 2.0 * half) * k as f64 / n as f64;
+                    let (a, b, mid) = (contour::point_at(line, &s, at - half), contour::point_at(line, &s, at + half), contour::point_at(line, &s, at));
+                    let straight = (b.0 - a.0).hypot(b.1 - a.1) / (2.0 * half);
+                    if straight < 0.93 {
+                        continue;
+                    }
+                    let (dx, dy) = if b.0 < a.0 { (a.0 - b.0, a.1 - b.1) } else { (b.0 - a.0, b.1 - a.1) };
+                    let t = dy.atan2(dx);
+                    let t = if t <= -std::f64::consts::FRAC_PI_2 + 1e-6 { t + std::f64::consts::PI } else { t };
+                    let item = TextItem {
+                        x: mid.0 - 0.36 * size * t.sin(), y: mid.1 + 0.36 * size * t.cos(), runs: runs.clone(), size, anchor: Anchor::Middle,
+                        rotate: -t.to_degrees(), color, role: Role::Annotation, panel: Some(pi), what: format!("contour label \"{}\"", text::plain(&runs)),
+                    };
+                    let q = item.bbox();
+                    if q[0] < r[0] + 2.0 || q[2] > r[2] - 2.0 || q[1] < r[1] + 2.0 || q[3] > r[3] - 2.0 || taken.iter().any(|o| q[0] < o[2] + 3.0 && q[2] > o[0] - 3.0 && q[1] < o[3] + 3.0 && q[3] > o[1] - 3.0) {
+                        continue;
+                    }
+                    let score = straight - 0.04 * (at / len - 0.5).abs() - 0.03 * t.abs();
+                    if best.as_ref().is_none_or(|b| score > b.0) {
+                        best = Some((score, at, item));
+                    }
+                }
+            }
+            match best {
+                Some((_, at, item)) => {
+                    let (before, after) = (contour::piece(line, &s, 0.0, at - half), contour::piece(line, &s, at + half, len));
+                    if contour::is_closed(line) {
+                        draw(&after.into_iter().chain(before.into_iter().skip(1)).collect::<Vec<_>>());
+                    } else {
+                        draw(&before);
+                        draw(&after);
+                    }
+                    taken.push(item.bbox());
+                    sc.items.push(Item::Text(item));
+                }
+                None => draw(line),
+            }
+        }
+        if !d.is_empty() {
+            sc.items.push(Item::Path { d: d.d, stroke: Some(Stroke { color, width, dash: c.dash.clone(), round: c.dash.is_empty() }), fill: None, clip: Some(pi) });
+        }
+    }
+    if !missing.is_empty() && matches!(c.want, heat::Levels::At(_)) {
+        let (a, b) = m.z_range(&p.x.spec, &p.y.spec, z.log).unwrap_or((z.lo, z.hi));
+        diags.push(Diag::warn("level_not_reached", format!("no contour line at {}: the values run from {} to {}", missing.join(", "), sig(a, 4), sig(b, 4))).panel(pi));
+    }
+    if m.look == heat::Look::Lines && c.color.is_none() {
+        let faint: Vec<String> = m.levels.iter().filter(|v| line_color(m, z, **v).contrast(&sc.background_or_white()) < 1.5).map(|v| sig(*v, 6).to_string()).collect();
+        if !faint.is_empty() {
+            diags.push(Diag::warn("low_contrast", format!("the contour line(s) at {} are hard to see on the background; set `color`, use another `colormap`, or fill the contours", faint.join(", "))).panel(pi));
+        }
+    }
+    if c.labels && taken.is_empty() && !m.levels.is_empty() {
+        diags.push(Diag::warn("no_room_for_labels", "no contour line is long and straight enough to carry its value; enlarge the figure or use fewer `levels`").panel(pi));
+    }
+    out
+}
+
 /// Draw the cells. Returns a note when neighbouring cells had to be averaged.
 fn draw_map(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &Style, diags: &mut Vec<Diag>) -> Option<String> {
-    let z = p.z.as_ref()?;
+    let z = p.z.as_ref().filter(|_| m.look == heat::Look::Cells)?;
     let r = p.r;
     // Only the part inside the axes counts for how fine the cells are.
     let (w, h) = ((p.px(*m.xe.last()?) - p.px(m.xe[0])).abs(), (p.py(*m.ye.last()?, false) - p.py(m.ye[0], false)).abs());
@@ -1255,14 +1414,37 @@ fn draw_bar(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, z: &Ax, pi: usize, st:
     let fs = st.fs;
     let a = x1 + p.y2.as_ref().map(|a| y_side(a, st)).unwrap_or(0.0) + BAR_GAP * fs;
     let b = a + BAR_WIDTH * fs;
-    let mut cells = heat::Shades::new();
-    let n = heat::SHADES;
-    let at = |k: usize| y1 - k as f64 / n as f64 * (y1 - y0);
-    for k in 0..n {
-        cells.add(k as f64 / (n - 1) as f64, [a, at(k + 1), b, at(k)]);
+    let level_y = |v: f64| y1 - z.frac(v).clamp(0.0, 1.0) * (y1 - y0);
+    match m.look {
+        heat::Look::Cells => {
+            let mut cells = heat::Shades::new();
+            let n = heat::SHADES;
+            let at = |k: usize| y1 - k as f64 / n as f64 * (y1 - y0);
+            for k in 0..n {
+                cells.add(k as f64 / (n - 1) as f64, [a, at(k + 1), b, at(k)]);
+            }
+            sc.clips.push([a, y0, b, y1]);
+            sc.items.push(Item::Cells { layers: cells.layers(&m.cmap), clip: Some(sc.clips.len() - 1) });
+        }
+        heat::Look::Bands => {
+            let below = z.lo - (z.hi - z.lo).abs();
+            for (from, v) in std::iter::once((y1, m.levels.first().map(|l| l.min(below)).unwrap_or(z.lo))).chain(m.levels.iter().map(|v| (level_y(*v), *v))) {
+                if from > y0 {
+                    let mut d = PathData::new();
+                    d.rect(a, y0, b, from);
+                    sc.items.push(Item::Path { d: d.d, stroke: None, fill: Some(m.color(v, z.lo, z.hi, &|v| z.frac(v))), clip: None });
+                }
+            }
+        }
+        heat::Look::Lines => {}
     }
-    sc.clips.push([a, y0, b, y1]);
-    sc.items.push(Item::Cells { layers: cells.layers(&m.cmap), clip: Some(sc.clips.len() - 1) });
+    if let Some(c) = m.contours.as_ref().filter(|c| c.width != Some(0.0)) {
+        for v in m.levels.iter().filter(|v| z.contains(**v)) {
+            let mut d = PathData::new();
+            d.move_to(a, level_y(*v)).line_to(b, level_y(*v));
+            sc.items.push(Item::Path { d: d.d, stroke: Some(Stroke::solid(line_color(m, z, *v), c.width.unwrap_or(st.aw))), fill: None, clip: None });
+        }
+    }
     let mut pd = PathData::new();
     pd.rect(a, y0, b, y1);
     let len = if st.tick_out { st.tl } else { 0.0 };
@@ -1670,6 +1852,7 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
         });
     }
     sc.items.push(Item::Path { d: g.d, stroke: Some(Stroke::solid(Rgba::rgb(0xdd, 0xdd, 0xdd), st.aw * 0.7)), fill: None, clip: Some(pi) });
+    let contours = p.map().map(|m| draw_contours(sc, p, m, pi, st, diags)).unwrap_or_default();
     p.rs.iter().for_each(|s| draw_series(sc, p, s, pi));
     p.rs.iter().for_each(|s| draw_fit(sc, p, s, pi));
     draw_frame(sc, p, pi, st);
@@ -1731,15 +1914,19 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
         if let Some(m) = &s.map {
             m.report(&mut o);
             if let Some(z) = &p.z {
-                let beyond = m.z.iter().filter(|v| v.is_finite() && !z.contains(**v) && !(z.log && **v <= 0.0)).count();
+                let v = m.tri.as_ref().filter(|_| m.look != heat::Look::Cells).map(|t| &t.z).unwrap_or(&m.z);
+                let beyond = v.iter().filter(|v| v.is_finite() && !z.contains(**v) && !(z.log && **v <= 0.0)).count();
                 if beyond > 0 {
-                    o.insert("cells_beyond_color_scale".into(), json!(beyond));
+                    o.insert(if m.look == heat::Look::Cells { "cells_beyond_color_scale" } else { "points_beyond_color_scale" }.into(), json!(beyond));
                 }
             }
             if m.xe[m.xe.len() - 1] <= p.x.lo || m.xe[0] >= p.x.hi || m.ye[m.ye.len() - 1] <= p.y.lo || m.ye[0] >= p.y.hi {
                 diags.push(Diag::warn("series_not_visible", format!("series {i} lies entirely outside the axis limits")).panel(pi));
             }
-            let notes: Vec<&String> = s.notes.iter().chain(map_note.as_ref()).collect();
+            if !contours.lines.is_empty() {
+                o.insert("contours".into(), json!(contours.lines));
+            }
+            let notes: Vec<&String> = s.notes.iter().chain(map_note.as_ref()).chain(&contours.notes).collect();
             if !notes.is_empty() {
                 o.insert("notes".into(), json!(notes));
             }

@@ -296,3 +296,51 @@ fn global_fit_mistakes_are_explained() {
     assert_eq!(with("datasets", json!([{"y": "A"}, {"y": "B", "params": {"tau": 3}}])).at.as_deref(), Some("datasets[1]"));
     assert_eq!(err("fit", json!({"model": "linear"})).message, "missing field `data`");
 }
+
+fn hill(kind: &str, extra: Value) -> Value {
+    let g: Vec<f64> = (0..15).map(|i| i as f64 - 7.0).collect();
+    let z: Vec<Vec<f64>> = g.iter().map(|y| g.iter().map(|x| 50.0 - x * x - y * y).collect()).collect();
+    let mut s = json!({"type": kind, "x": g, "y": g, "z": z});
+    s.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    json!({"x": "x", "y": "y", "z": "z", "series": [s]})
+}
+
+#[test]
+fn contours_are_reported() {
+    let r = ok("plot", hill("contour", json!({"levels": [10, 34, 80], "level_labels": true})));
+    let p = &r["panels"][0];
+    assert_eq!(p["series"][0]["contours"], json!([{"level": 10.0, "lines": 1, "closed": 1}, {"level": 34.0, "lines": 1, "closed": 1}, {"level": 80.0, "lines": 0, "closed": 0}]));
+    assert_eq!(codes(&r), ["level_not_reached"]);
+    // The axes end at the outer points, not half a cell further.
+    assert_eq!((&p["x"]["min"], &p["x"]["max"]), (&json!(-7.0), &json!(7.0)));
+    let r = ok("plot", hill("heatmap", json!({"levels": 5})));
+    assert!(r["ok"] == true && r["panels"][0]["series"][0]["contours"].as_array().unwrap().len() >= 4, "{r}");
+}
+
+#[test]
+fn scattered_points_are_joined() {
+    let x: Vec<f64> = (0..80).map(|i| (i as f64 * 0.618034).fract() * 50.0).collect();
+    let y: Vec<f64> = (0..80).map(|i| (i as f64 * 0.754878).fract()).collect();
+    let z: Vec<f64> = x.iter().zip(&y).map(|(x, y)| x + 10.0 * y).collect();
+    let q = |kind: &str, extra: Value| {
+        let mut s = json!({"type": kind, "x": x, "y": y, "z": z});
+        s.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        ok("plot", json!({"x": "x", "y": "y", "z": "z", "series": [s]}))
+    };
+    let r = q("contour", json!({}));
+    assert!(r["ok"] == true && r["panels"][0]["series"][0]["points"] == 80, "{r}");
+    let r = q("heatmap", json!({"interpolate": [40, 30]}));
+    assert!(r["ok"] == true && r["panels"][0]["series"][0]["grid"] == json!([40, 30]), "{r}");
+    assert!(codes(&q("heatmap", json!({}))).contains(&"sparse_map".to_string()));
+}
+
+#[test]
+fn contour_mistakes_are_explained() {
+    let at = |kind: &str, extra: Value| err("plot", hill(kind, extra)).at;
+    assert_eq!(at("contour", json!({"levels": "many"})).as_deref(), Some("series[0].levels"));
+    assert_eq!(at("contour", json!({"show_values": true})).as_deref(), Some("series[0].show_values"));
+    assert_eq!(at("contour", json!({"fill": "red"})).as_deref(), Some("series[0].fill"));
+    assert_eq!(at("heatmap", json!({"level_labels": true})).as_deref(), Some("series[0].level_labels"));
+    assert_eq!(at("heatmap", json!({"interpolate": 5})).as_deref(), Some("series[0].interpolate"));
+    assert_eq!(at("line", json!({})).as_deref(), Some("series[0].z"));
+}
