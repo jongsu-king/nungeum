@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-22
 
 - Contours: series type `contour`, filled or as lines, with values on the lines; `levels` draws contour lines over a `heatmap`.
 - `interpolate` fills the space between scattered points of a heat map. Contours do this by themselves.
