@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Global fits: `fit` takes several `datasets` and the names of `shared` parameters, and tests whether sharing is justified.
+
 ## 0.3.0 - 2026-12-22
 
 - Heat maps: series type `heatmap` with a color bar, from a table of points, a table whose column names are positions, or a matrix. Linear and log color scales, five color maps, values written into cells.

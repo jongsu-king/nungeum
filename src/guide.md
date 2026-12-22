@@ -66,6 +66,8 @@ Starting values are estimated. Set them, or limits, by parameter name: "params":
 In a sum, parameters are prefixed with the component and its number; for a single model they are plain (`tau`, `slope`).
 Own formula: {"model": "expr", "expr": "J0*(exp(x/(n*0.02585)) - 1)", "params": {"J0": 1e-9, "n": 1.5}}.
 
+Several datasets with common parameters (global fit): {"data": "d.csv", "x": "t", "model": "exp_decay", "shared": ["tau"], "datasets": [{"y": "A"}, {"y": "B"}]}. Each entry may have its own data, x, y, yerr, steps, range, label and params. A small `p` in `sharing_test` means the datasets disagree on the shared parameters.
+
 Reading the answer: `converged` must be true. `warnings` lists reasons to distrust the numbers; pass them on with the result. A high R² alone does not show that the model is right. `stderr` is one standard error; quote value ± stderr.
 
 ## Before using a figure

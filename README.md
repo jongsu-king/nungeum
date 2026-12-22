@@ -337,6 +337,28 @@ Shortened answer of `nungeum fit '{"data": "examples/decay.csv", "y": "PL", "yer
 - `warnings` lists reasons to distrust the numbers. Pass them on with the result.
 - A high R² alone does not show that the model is right. Look at the residuals.
 
+### Global fits
+
+Several datasets can be fitted at once with parameters in common. Here three films share both lifetimes and keep their own amplitudes ([examples/global.json](examples/global.json), synthetic data):
+
+```json
+{
+  "data": "decays.csv",
+  "x": "Time",
+  "model": "biexp_decay",
+  "shared": ["tau1", "tau2"],
+  "datasets": [{"y": "Film A"}, {"y": "Film B"}, {"y": "Film C"}],
+  "output": "out/global.png"
+}
+```
+
+![Three decays with shared lifetimes](docs/global.png)
+
+- `shared` names the common parameters. All others are fitted for each dataset.
+- An entry of `datasets` can have its own `data`, `x`, `y`, `yerr`, `steps`, `range`, `label` and `params`; what it leaves out comes from the request. A known constant of one dataset, such as a temperature in `expr`, goes in its `params` as `{"init": 300, "fixed": true}`.
+- `sharing_test` compares the result with separate fits (F test, or chi-square with `absolute_sigma`) and lists the separate values. A small `p` means the datasets do not agree on the shared parameters, and gives a warning.
+- Without `yerr`, a dataset with much larger y values dominates; the report says so.
+
 ## Peaks and areas
 
 ```json
@@ -409,6 +431,8 @@ Exit status: 0 done, 1 failed, 2 bad request.
 
 **Against SciPy.** Six fits (two Gaussians on a line, weighted exponential with relative and with absolute errors, pseudo-Voigt, logistic, sine) were compared with `scipy.optimize.curve_fit` on synthetic data. Parameters agreed to within 1e-6 of a standard error, standard errors to within 0.03%.
 
+**Global fits against SciPy.** Six synthetic cases (2 to 6 datasets) agreed with `scipy.optimize.least_squares`: parameters within 1e-5 standard errors, standard errors within 0.04%. In 400 simulated cases where sharing was correct, `p` fell below 0.05 in 5% of them.
+
 **On real files.**
 
 - 36 workbooks (measurements, course data, equipment lists): 2.7 million numeric cells were identical to those read by openpyxl. Which rows belong to the table is a judgement, so check `range`.
@@ -424,7 +448,6 @@ This is an early release. Check important results with a second program.
 - One heat map per panel.
 - Spreadsheets are read, not written; results are saved as CSV.
 - `.xlsb` files are read by the same library but were not tested here.
-- No fit with parameters shared across datasets.
 - No interactive window.
 - Text layout is computed from built-in Helvetica widths. With a very different font, check the picture as well as the report.
 

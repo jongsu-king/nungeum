@@ -216,6 +216,11 @@ pub fn gammq(a: f64, x: f64) -> f64 {
     }
 }
 
+/// Probability that an F variable with (d1, d2) degrees exceeds `f`.
+pub fn f_sf(f: f64, d1: f64, d2: f64) -> f64 {
+    if !(f.is_finite() && d1 > 0.0 && d2 > 0.0) { f64::NAN } else { betai(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f)) }
+}
+
 /// Probability that a chi-square variable with `dof` degrees exceeds `chi2`.
 pub fn chi2_sf(chi2: f64, dof: f64) -> f64 {
     gammq(dof / 2.0, chi2 / 2.0)

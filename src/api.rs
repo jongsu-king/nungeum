@@ -103,6 +103,8 @@ struct TransformReq {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FitReq {
+    /// May be left out when every entry of `datasets` has its own.
+    #[serde(default)]
     #[schemars(with = "DataSchema")]
     data: Value,
     /// x column. Default: the first numeric column.
@@ -141,6 +143,38 @@ struct FitReq {
     /// Evaluate the fitted curve at these x values.
     #[serde(default)]
     predict: Vec<f64>,
+    /// Global fit: the model is fitted to all of these at once, with the parameters
+    /// in `shared` common to them. What an entry leaves out is taken from the request.
+    #[serde(default)]
+    datasets: Vec<DatasetReq>,
+    /// Parameters with one value for all `datasets`, e.g. `["tau"]`.
+    #[serde(default)]
+    shared: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DatasetReq {
+    /// Name in the report and the figure. Default: the y column.
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "Option<DataSchema>")]
+    data: Option<Value>,
+    #[serde(default)]
+    x: Option<String>,
+    #[serde(default)]
+    y: Option<String>,
+    #[serde(default)]
+    yerr: Option<String>,
+    #[serde(default)]
+    steps: Option<Vec<Step>>,
+    #[serde(default)]
+    range: Option<[f64; 2]>,
+    /// Starting values, limits or known constants of this dataset only.
+    #[serde(default)]
+    #[schemars(with = "std::collections::BTreeMap<String, Value>")]
+    params: Map<String, Value>,
 }
 
 #[derive(JsonSchema)]
@@ -433,7 +467,113 @@ fn xy(data: &Value, x: Option<String>, y: Option<String>, e: Option<String>, ste
     })
 }
 
+fn run_global(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
+    if r.datasets.len() < 2 {
+        return Err(NgError::new("spec", "a global fit needs at least two `datasets`").at("datasets"));
+    }
+    if r.shared.is_empty() {
+        return Err(NgError::new("spec", "say in `shared` which parameters are common to the datasets").hint("without common parameters, fit each dataset by itself").at("shared"));
+    }
+    let mut read = Vec::new();
+    let mut sets: Vec<fit::Set> = Vec::new();
+    for (i, q) in r.datasets.iter().enumerate() {
+        let at = |mut e: NgError| {
+            let inner = e.at.take().map(|a| format!(".{a}")).unwrap_or_default();
+            e.at(format!("datasets[{i}]{inner}"))
+        };
+        let data = q.data.as_ref().unwrap_or(&r.data);
+        if data.is_null() {
+            return Err(at(NgError::new("spec", "this dataset has no `data`").hint("give `data` here or once for all datasets")));
+        }
+        let or = |a: &Option<String>, b: &Option<String>| a.clone().or(b.clone());
+        let d = xy(data, or(&q.x, &r.x), or(&q.y, &r.y), or(&q.yerr, &r.yerr), q.steps.as_ref().unwrap_or(&r.steps), base).map_err(at)?;
+        let stem = d.source.as_deref().and_then(|s| Path::new(s).file_stem()).and_then(|s| s.to_str());
+        let mut label = q.label.clone().unwrap_or_else(|| if q.y.is_none() && q.data.is_some() { stem.unwrap_or(&d.yname).to_string() } else { d.yname.clone() });
+        if sets.iter().any(|s| s.label == label) {
+            label = format!("{label} ({})", i + 1);
+        }
+        sets.push(fit::Set { label, x: d.x.clone(), y: d.y.clone(), sigma: d.e.clone(), params: q.params.clone(), range: q.range });
+        read.push(d);
+    }
+    let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, max_iter: r.max_iter };
+    let res = fit::fit_global(&sets, &r.shared, &spec)?;
+    let mut out = res.report.clone();
+    let curve = |d: usize, x: f64| res.model.eval(x, &res.values[d]);
+    for (i, d) in read.iter().enumerate() {
+        let o = &mut out["datasets"][i];
+        o["x"] = json!(d.xname);
+        o["y"] = json!(d.yname);
+        if let Some(s) = &d.source {
+            o["source"] = json!(s);
+            if let Some(h) = sha256_file(s) {
+                o["sha256"] = json!(h);
+            }
+        }
+        if !d.notes.is_empty() {
+            o["data_notes"] = json!(d.notes);
+        }
+        if !r.predict.is_empty() {
+            o["predict"] = json!(r.predict.iter().map(|x| json!({"x": x, "y": sig(curve(i, *x), 8)})).collect::<Vec<_>>());
+        }
+    }
+    let mut preview = None;
+    if r.output.is_some() || image {
+        let (mut top, mut low) = (Vec::new(), Vec::new());
+        let many = sets.len() > 8;
+        for (i, d) in read.iter().enumerate() {
+            let q = &out["datasets"][i]["x_range"];
+            let (lo, hi) = (q[0].as_f64().unwrap(), q[1].as_f64().unwrap());
+            let color = if many { json!(plot::color::sample_map(&plot::color::colormap(None)?.0, 0.9 * i as f64 / (sets.len() - 1) as f64).hex()) } else { json!(format!("C{i}")) };
+            let ms = if d.x.len() > 300 { 1.8 } else { 3.0 };
+            let mut data = json!({"type": "scatter", "x": d.x, "y": d.y, "label": plot::text::escape_markup(&sets[i].label), "marker": "circle", "marker_size": ms, "marker_fill": "none", "color": color});
+            if let Some(e) = &d.e {
+                data["yerr"] = json!(e);
+            }
+            top.push(data);
+            let gx: Vec<f64> = (0..=600).map(|k| lo + (hi - lo) * k as f64 / 600.0).collect();
+            let gy: Vec<f64> = gx.iter().map(|x| curve(i, *x)).collect();
+            top.push(json!({"type": "line", "x": gx, "y": gy, "color": color, "dash": "solid"}));
+            let inside: Vec<usize> = (0..d.x.len()).filter(|k| d.x[*k] >= lo && d.x[*k] <= hi && d.y[*k].is_finite()).collect();
+            let rx: Vec<f64> = inside.iter().map(|k| d.x[*k]).collect();
+            let ry: Vec<f64> = inside.iter().map(|k| d.y[*k] - curve(i, d.x[*k])).collect();
+            low.push(json!({"type": "scatter", "x": rx, "y": ry, "marker": "circle", "marker_size": ms * 0.8, "color": color, "label": format!("{i}")}));
+        }
+        let (xl, yl) = (&read[0].xlabel, if read.iter().all(|d| d.ylabel == read[0].ylabel) { &read[0].ylabel } else { "y" });
+        let fig = json!({
+            "width": 85, "height": 85,
+            "layout": {"cols": 1, "rows": 4, "share_x": true},
+            "panels": [
+                {"row": 0, "rowspan": 3, "x": xl, "y": yl, "series": top},
+                {"row": 3, "x": xl, "y": "Residual", "series": low, "legend": false,
+                 "annotations": [{"type": "hline", "y": 0, "color": "#555555", "dash": "solid"}]}
+            ]
+        });
+        let f = plot::build(&parse(fig)?, base)?;
+        if let Some(o) = &r.output {
+            for d in &read {
+                for p in output_list(o)? {
+                    protect_source(&out_path(&p, base), d.source.as_deref())?;
+                }
+            }
+            out["outputs"] = save(&f, o, base, None)?;
+        }
+        if image {
+            preview = Some(preview_png(&f)?);
+        }
+    }
+    Ok(Reply { json: out, image: preview })
+}
+
 fn run_fit(r: FitReq, base: Option<&Path>, image: bool) -> Result<Reply> {
+    if !r.datasets.is_empty() {
+        return run_global(r, base, image);
+    }
+    if !r.shared.is_empty() {
+        return Err(NgError::new("spec", "`shared` needs `datasets`").hint("list the datasets: \"datasets\": [{\"y\": \"A\"}, {\"y\": \"B\"}]").at("shared"));
+    }
+    if r.data.is_null() {
+        return Err(NgError::new("spec", "missing field `data`"));
+    }
     let d = xy(&r.data, r.x, r.y, r.yerr, &r.steps, base)?;
     let spec = FitSpec { model: r.model, expr: r.expr, params: r.params, range: r.range, absolute_sigma: r.absolute_sigma, max_iter: r.max_iter };
     let res = fit::fit(&d.x, &d.y, d.e.as_deref(), &spec)?;

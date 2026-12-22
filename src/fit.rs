@@ -17,6 +17,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod global;
+pub use global::{GlobalResult, Set, fit_global};
+
 const LN2X4: f64 = 2.772_588_722_239_781; // 4 ln 2
 const MAX_EXPR_PARAMS: usize = 32;
 
@@ -754,6 +757,15 @@ fn natural_bounds(model: &Model) -> (Vec<f64>, Vec<f64>) {
 
 // ---------------------------------------------------------------- Levenberg–Marquardt
 
+/// What the solver needs to know about a least-squares problem.
+trait Residuals {
+    fn len(&self) -> usize;
+    /// Weighted residuals into `out`; returns their sum of squares.
+    fn residuals(&self, p: &[f64], out: &mut [f64]) -> f64;
+    /// Jacobian of the weighted model with respect to the free parameters (m × nf, row-major).
+    fn jacobian(&self, p: &[f64], free: &[usize], lo: &[f64], hi: &[f64]) -> Vec<f64>;
+}
+
 struct Problem<'a> {
     model: &'a Model,
     x: &'a [f64],
@@ -761,7 +773,10 @@ struct Problem<'a> {
     w: &'a [f64],
 }
 
-impl Problem<'_> {
+impl Residuals for Problem<'_> {
+    fn len(&self) -> usize {
+        self.x.len()
+    }
     fn residuals(&self, p: &[f64], out: &mut [f64]) -> f64 {
         let mut chi2 = 0.0;
         for i in 0..self.x.len() {
@@ -772,7 +787,6 @@ impl Problem<'_> {
         chi2
     }
 
-    /// Jacobian of the weighted model with respect to the free parameters (m × nf, row-major).
     fn jacobian(&self, p: &[f64], free: &[usize], lo: &[f64], hi: &[f64]) -> Vec<f64> {
         let m = self.x.len();
         let nf = free.len();
@@ -806,8 +820,8 @@ struct LmOut {
     message: String,
 }
 
-fn levenberg_marquardt(prob: &Problem, p0: &[f64], free: &[usize], lo: &[f64], hi: &[f64], max_iter: usize) -> LmOut {
-    let m = prob.x.len();
+fn levenberg_marquardt(prob: &impl Residuals, p0: &[f64], free: &[usize], lo: &[f64], hi: &[f64], max_iter: usize) -> LmOut {
+    let m = prob.len();
     let nf = free.len();
     let mut p = p0.to_vec();
     let mut r = vec![0.0; m];
@@ -828,6 +842,9 @@ fn levenberg_marquardt(prob: &Problem, p0: &[f64], free: &[usize], lo: &[f64], h
         for i in 0..m {
             let row = &jac[i * nf..(i + 1) * nf];
             for k in 0..nf {
+                if row[k] == 0.0 {
+                    continue;
+                }
                 g[k] += row[k] * r[i];
                 for l in k..nf {
                     a[k * nf + l] += row[k] * row[l];
@@ -923,13 +940,10 @@ fn levenberg_marquardt(prob: &Problem, p0: &[f64], free: &[usize], lo: &[f64], h
 
 // ---------------------------------------------------------------- the fit
 
-/// Fit `spec.model` to (x, y). `sigma` are 1σ uncertainties of y.
-pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec) -> Result<FitResult> {
-    let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
-    let np = model.names.len();
-
-    // Usable points: finite, inside the range, sorted by x.
-    let (rlo, rhi) = spec.range.map(|r| (r[0].min(r[1]), r[0].max(r[1]))).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+/// Points to fit: finite, inside the range, sorted by x. Returns x, y, weights
+/// and the number of points left out.
+fn usable_points(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, range: Option<[f64; 2]>) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, usize)> {
+    let (rlo, rhi) = range.map(|r| (r[0].min(r[1]), r[0].max(r[1]))).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
     let mut rows: Vec<usize> = (0..x_in.len().min(y_in.len()))
         .filter(|&i| x_in[i].is_finite() && y_in[i].is_finite() && x_in[i] >= rlo && x_in[i] <= rhi)
         .filter(|&i| sigma_in.map(|s| s[i].is_finite()).unwrap_or(true))
@@ -942,7 +956,7 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
     let n = x.len();
     if n == 0 {
         let hint = match num::min_max(x_in) {
-            Some((a, b)) if spec.range.is_some() => format!("x runs from {a} to {b}; `range` is [{rlo}, {rhi}]"),
+            Some((a, b)) if range.is_some() => format!("x runs from {a} to {b}; `range` is [{rlo}, {rhi}]"),
             _ => "check that the x and y columns hold numbers".to_string(),
         };
         return Err(NgError::new("data", "no usable data points to fit").hint(hint));
@@ -957,16 +971,23 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
         }
         None => vec![1.0; n],
     };
+    Ok((x, y, w, dropped))
+}
 
-    // Starting values, bounds, fixed parameters.
-    let mut notes = model.notes.clone();
-    if dropped > 0 {
-        notes.push(format!("{dropped} point(s) with missing values were left out"));
-    }
-    let mut p0 = guess(&model, &x, &y, &|n| spec.params.get(n).and_then(|v| parse_param(n, v).ok()).and_then(|s| s.init), &mut notes);
-    let (mut lo, mut hi) = natural_bounds(&model);
+struct Start {
+    p0: Vec<f64>,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    fixed: Vec<bool>,
+}
+
+/// Starting values, bounds and fixed parameters: estimated, then as the caller set them.
+fn starting_values(model: &Model, params: &Map<String, Value>, x: &[f64], y: &[f64], notes: &mut Vec<String>) -> Result<Start> {
+    let (np, n) = (model.names.len(), x.len());
+    let mut p0 = guess(model, x, y, &|n| params.get(n).and_then(|v| parse_param(n, v).ok()).and_then(|s| s.init), notes);
+    let (mut lo, mut hi) = natural_bounds(model);
     let mut fixed = vec![false; np];
-    for (name, v) in &spec.params {
+    for (name, v) in params {
         let j = model.names.iter().position(|n| n == name).unwrap();
         let s = parse_param(name, v)?;
         if let Some(v) = s.init {
@@ -995,6 +1016,165 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
             }
         }
     }
+    Ok(Start { p0, lo, hi, fixed })
+}
+
+/// One parameter of the report; adds what is doubtful about it to `warnings`.
+fn param_report(name: &str, p: f64, (lo, hi): (f64, f64), fixed: bool, stderr: Option<f64>, tcrit: f64, warnings: &mut Vec<String>) -> Value {
+    let at_bound = if fixed {
+        None
+    } else if p <= lo {
+        Some("min")
+    } else if p >= hi {
+        Some("max")
+    } else {
+        None
+    };
+    if let Some(b) = at_bound {
+        warnings.push(format!(
+            "'{}' ended on its {} bound ({}); its uncertainty is not meaningful and the bound may be shaping the fit",
+            name,
+            if b == "min" { "lower" } else { "upper" },
+            sig(p, 6)
+        ));
+    }
+    if let Some(se) = stderr {
+        if at_bound.is_none() && p != 0.0 && se > p.abs() {
+            warnings.push(format!(
+                "'{}' is not determined by the data: its standard error ({}) is larger than its value ({})",
+                name,
+                sig(se, 3),
+                sig(p, 4)
+            ));
+        }
+    }
+    let rep = ParamReport {
+        value: sig(p, 10),
+        stderr: stderr.map(|s| sig(s, 4)),
+        ci95: stderr.filter(|_| tcrit.is_finite()).map(|s| [sig(p - tcrit * s, 8), sig(p + tcrit * s, 8)]),
+        fixed,
+        at_bound,
+    };
+    serde_json::to_value(rep).unwrap()
+}
+
+/// Too few sign changes for random scatter (runs test). `r`: residuals in order of x.
+fn residual_warning(r: &[f64]) -> Option<String> {
+    let n = r.len();
+    if n >= 20 {
+        let signs: Vec<bool> = r.iter().map(|r| *r >= 0.0).collect();
+        let n1 = signs.iter().filter(|s| **s).count() as f64;
+        let n2 = n as f64 - n1;
+        if n1 > 0.0 && n2 > 0.0 {
+            let runs = 1.0 + signs.windows(2).filter(|w| w[0] != w[1]).count() as f64;
+            let mu = 2.0 * n1 * n2 / (n1 + n2) + 1.0;
+            let var = (mu - 1.0) * (mu - 2.0) / (n1 + n2 - 1.0);
+            if var > 0.0 {
+                let z = (runs - mu) / var.sqrt();
+                if z < -4.0 {
+                    return Some(format!(
+                        "the residuals are not random (runs test z = {}): the model shape does not match the data; look at the residual plot and consider another model or more components",
+                        sig(z, 3)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Peaks outside the data or as narrow as one point, and sines without a full period.
+fn shape_warnings(model: &Model, p: &[f64], x: &[f64]) -> Vec<String> {
+    let n = x.len();
+    let mut warnings = Vec::new();
+    let spacing = (x[n - 1] - x[0]).abs() / (n as f64 - 1.0).max(1.0);
+    for c in &model.comps {
+        if c.kind == Kind::Sine && p[c.off + 2].abs() * (x[n - 1] - x[0]).abs() < 0.75 {
+            warnings.push(format!("the data cover less than one period of {}: its amplitude, frequency and offset are poorly determined", c.label));
+        }
+        if is_peak(c.kind) {
+            let (center, fwhm) = (p[c.off + 1], p[c.off + 2]);
+            if center < x[0] || center > x[n - 1] {
+                warnings.push(format!("the center of {} ({}) lies outside the fitted x range", c.label, sig(center, 5)));
+            }
+            if fwhm < 2.0 * spacing {
+                warnings.push(format!("{} is narrower than two data points (fwhm {}, spacing {}): it may be fitting a spike", c.label, sig(fwhm, 3), sig(spacing, 3)));
+            }
+        }
+    }
+    warnings
+}
+
+/// Areas and lifetimes with propagated uncertainty. `cov` belongs to the `free` parameters.
+fn derived_values(model: &Model, p: &[f64], free: &[usize], cov: Option<&[f64]>) -> Map<String, Value> {
+    let nf = free.len();
+    let mut derived = Map::new();
+    let mut add_derived = |name: String, f: &dyn Fn(&[f64]) -> f64| {
+        let v = f(p);
+        if !v.is_finite() {
+            return;
+        }
+        let mut o = Map::new();
+        o.insert("value".into(), json!(sig(v, 8)));
+        if let Some(c) = cov {
+            let mut grad = vec![0.0; nf];
+            for (k, &j) in free.iter().enumerate() {
+                let h = if p[j] != 0.0 { 1e-6 * p[j].abs() } else { 1e-9 };
+                let mut q = p.to_vec();
+                q[j] = p[j] + h;
+                let up = f(&q);
+                q[j] = p[j] - h;
+                let dn = f(&q);
+                grad[k] = (up - dn) / (2.0 * h);
+            }
+            let mut var = 0.0;
+            for a in 0..nf {
+                for b in 0..nf {
+                    var += grad[a] * c[a * nf + b] * grad[b];
+                }
+            }
+            if var >= 0.0 && var.is_finite() {
+                o.insert("stderr".into(), json!(sig(var.sqrt(), 4)));
+            }
+        }
+        derived.insert(name, Value::Object(o));
+    };
+    let single = model.comps.len() == 1;
+    for c in &model.comps {
+        let o = c.off;
+        let pre = if single { String::new() } else { format!("{}_", c.label) };
+        const GA: f64 = 1.064_467_019_431_226; // sqrt(pi / (4 ln 2))
+        match c.kind {
+            Kind::Gaussian => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * GA),
+            Kind::Lorentzian => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * std::f64::consts::FRAC_PI_2),
+            Kind::PseudoVoigt => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * (q[o + 3] * std::f64::consts::FRAC_PI_2 + (1.0 - q[o + 3]) * GA)),
+            Kind::BiExp => {
+                add_derived(format!("{pre}tau_avg_amplitude"), &|q| (q[o + 1] * q[o + 2] + q[o + 3] * q[o + 4]) / (q[o + 1] + q[o + 3]));
+                add_derived(format!("{pre}tau_avg_intensity"), &|q| {
+                    (q[o + 1] * q[o + 2] * q[o + 2] + q[o + 3] * q[o + 4] * q[o + 4]) / (q[o + 1] * q[o + 2] + q[o + 3] * q[o + 4])
+                });
+            }
+            Kind::ExpDecay => add_derived(format!("{pre}half_life"), &|q| q[o + 2] * std::f64::consts::LN_2),
+            _ => {}
+        }
+    }
+    derived
+}
+
+/// Fit `spec.model` to (x, y). `sigma` are 1σ uncertainties of y.
+pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec) -> Result<FitResult> {
+    let model = Model::parse(&spec.model, spec.expr.as_deref(), &spec.params)?;
+    let np = model.names.len();
+
+    let (x, y, w, dropped) = usable_points(x_in, y_in, sigma_in, spec.range)?;
+    let n = x.len();
+
+    // Starting values, bounds, fixed parameters.
+    let mut notes = model.notes.clone();
+    if dropped > 0 {
+        notes.push(format!("{dropped} point(s) with missing values were left out"));
+    }
+    let Start { p0, lo, hi, fixed } = starting_values(&model, &spec.params, &x, &y, &mut notes)?;
     let free: Vec<usize> = (0..np).filter(|j| !fixed[*j]).collect();
     let nf = free.len();
     if nf == 0 {
@@ -1057,41 +1237,8 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
     for j in 0..np {
         let k = free.iter().position(|f| *f == j);
         let stderr = k.and_then(|k| cov.as_ref().map(|c| c[k * nf + k])).filter(|v| *v >= 0.0 && v.is_finite()).map(f64::sqrt);
-        let at_bound = if fixed[j] {
-            None
-        } else if p[j] <= lo[j] {
-            Some("min")
-        } else if p[j] >= hi[j] {
-            Some("max")
-        } else {
-            None
-        };
-        if let Some(b) = at_bound {
-            warnings.push(format!(
-                "'{}' ended on its {} bound ({}); its uncertainty is not meaningful and the bound may be shaping the fit",
-                model.names[j],
-                if b == "min" { "lower" } else { "upper" },
-                sig(p[j], 6)
-            ));
-        }
-        if let Some(se) = stderr {
-            if at_bound.is_none() && p[j] != 0.0 && se > p[j].abs() {
-                warnings.push(format!(
-                    "'{}' is not determined by the data: its standard error ({}) is larger than its value ({})",
-                    model.names[j],
-                    sig(se, 3),
-                    sig(p[j], 4)
-                ));
-            }
-        }
-        let rep = ParamReport {
-            value: sig(p[j], 10),
-            stderr: stderr.map(|s| sig(s, 4)),
-            ci95: stderr.filter(|_| tcrit.is_finite()).map(|s| [sig(p[j] - tcrit * s, 8), sig(p[j] + tcrit * s, 8)]),
-            fixed: fixed[j],
-            at_bound,
-        };
-        params.insert(model.names[j].clone(), serde_json::to_value(rep).unwrap());
+        let rep = param_report(&model.names[j], p[j], (lo[j], hi[j]), fixed[j], stderr, tcrit, &mut warnings);
+        params.insert(model.names[j].clone(), rep);
     }
     if cov.is_none() {
         warnings.push("standard errors are unavailable: the parameters are not independently determined (the Jacobian is singular); fix or remove one of them".into());
@@ -1135,95 +1282,13 @@ pub fn fit(x_in: &[f64], y_in: &[f64], sigma_in: Option<&[f64]>, spec: &FitSpec)
         }
     }
     // Structure in the residuals: too few sign changes for random scatter.
-    if n >= 20 {
-        let signs: Vec<bool> = (0..n).map(|i| y[i] - model.eval(x[i], &p) >= 0.0).collect();
-        let n1 = signs.iter().filter(|s| **s).count() as f64;
-        let n2 = n as f64 - n1;
-        if n1 > 0.0 && n2 > 0.0 {
-            let runs = 1.0 + signs.windows(2).filter(|w| w[0] != w[1]).count() as f64;
-            let mu = 2.0 * n1 * n2 / (n1 + n2) + 1.0;
-            let var = (mu - 1.0) * (mu - 2.0) / (n1 + n2 - 1.0);
-            if var > 0.0 {
-                let z = (runs - mu) / var.sqrt();
-                if z < -4.0 {
-                    warnings.push(format!(
-                        "the residuals are not random (runs test z = {}): the model shape does not match the data; look at the residual plot and consider another model or more components",
-                        sig(z, 3)
-                    ));
-                }
-            }
-        }
-    }
+    warnings.extend(residual_warning(&(0..n).map(|i| y[i] - model.eval(x[i], &p)).collect::<Vec<_>>()));
     if r2.is_finite() && r2 < 0.8 {
         warnings.push(format!("R² is {}: the model explains little of the variation", sig(r2, 3)));
     }
-    let spacing = (x[n - 1] - x[0]).abs() / (n as f64 - 1.0).max(1.0);
-    for c in &model.comps {
-        if c.kind == Kind::Sine && p[c.off + 2].abs() * (x[n - 1] - x[0]).abs() < 0.75 {
-            warnings.push(format!("the data cover less than one period of {}: its amplitude, frequency and offset are poorly determined", c.label));
-        }
-        if is_peak(c.kind) {
-            let (center, fwhm) = (p[c.off + 1], p[c.off + 2]);
-            if center < x[0] || center > x[n - 1] {
-                warnings.push(format!("the center of {} ({}) lies outside the fitted x range", c.label, sig(center, 5)));
-            }
-            if fwhm < 2.0 * spacing {
-                warnings.push(format!("{} is narrower than two data points (fwhm {}, spacing {}): it may be fitting a spike", c.label, sig(fwhm, 3), sig(spacing, 3)));
-            }
-        }
-    }
+    warnings.extend(shape_warnings(&model, &p, &x));
 
-    // Derived quantities with propagated uncertainty.
-    let mut derived = Map::new();
-    let mut add_derived = |name: String, f: &dyn Fn(&[f64]) -> f64| {
-        let v = f(&p);
-        if !v.is_finite() {
-            return;
-        }
-        let mut o = Map::new();
-        o.insert("value".into(), json!(sig(v, 8)));
-        if let Some(c) = &cov {
-            let mut grad = vec![0.0; nf];
-            for (k, &j) in free.iter().enumerate() {
-                let h = if p[j] != 0.0 { 1e-6 * p[j].abs() } else { 1e-9 };
-                let mut q = p.clone();
-                q[j] = p[j] + h;
-                let up = f(&q);
-                q[j] = p[j] - h;
-                let dn = f(&q);
-                grad[k] = (up - dn) / (2.0 * h);
-            }
-            let mut var = 0.0;
-            for a in 0..nf {
-                for b in 0..nf {
-                    var += grad[a] * c[a * nf + b] * grad[b];
-                }
-            }
-            if var >= 0.0 && var.is_finite() {
-                o.insert("stderr".into(), json!(sig(var.sqrt(), 4)));
-            }
-        }
-        derived.insert(name, Value::Object(o));
-    };
-    let single = model.comps.len() == 1;
-    for c in &model.comps {
-        let o = c.off;
-        let pre = if single { String::new() } else { format!("{}_", c.label) };
-        const GA: f64 = 1.064_467_019_431_226; // sqrt(pi / (4 ln 2))
-        match c.kind {
-            Kind::Gaussian => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * GA),
-            Kind::Lorentzian => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * std::f64::consts::FRAC_PI_2),
-            Kind::PseudoVoigt => add_derived(format!("{pre}area"), &|q| q[o] * q[o + 2] * (q[o + 3] * std::f64::consts::FRAC_PI_2 + (1.0 - q[o + 3]) * GA)),
-            Kind::BiExp => {
-                add_derived(format!("{pre}tau_avg_amplitude"), &|q| (q[o + 1] * q[o + 2] + q[o + 3] * q[o + 4]) / (q[o + 1] + q[o + 3]));
-                add_derived(format!("{pre}tau_avg_intensity"), &|q| {
-                    (q[o + 1] * q[o + 2] * q[o + 2] + q[o + 3] * q[o + 4] * q[o + 4]) / (q[o + 1] * q[o + 2] + q[o + 3] * q[o + 4])
-                });
-            }
-            Kind::ExpDecay => add_derived(format!("{pre}half_life"), &|q| q[o + 2] * std::f64::consts::LN_2),
-            _ => {}
-        }
-    }
+    let derived = derived_values(&model, &p, &free, cov.as_deref());
 
     let report = FitReport {
         model: model.label.clone(),

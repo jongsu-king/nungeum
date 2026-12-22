@@ -260,3 +260,39 @@ fn heatmap_problems_are_reported() {
     let r = ok("plot", map(json!({"annotations": [{"type": "text", "x": 1, "y": 10, "text": "A", "color": "yellow", "anchor": "center"}]})));
     assert!(codes(&r).contains(&"low_contrast".to_string()), "{r}");
 }
+
+fn two_decays(tau2: f64) -> Value {
+    let x: Vec<f64> = (0..40).map(|i| i as f64).collect();
+    let y = |a: f64, t: f64| -> Vec<f64> { x.iter().enumerate().map(|(i, x)| 0.5 + a * (-x / t).exp() + 0.01 * ((i * 7919 % 13) as f64 / 6.0 - 1.0)).collect() };
+    json!({"data": {"columns": {"t": x, "A": y(1.0, 9.0), "B": y(3.0, tau2)}}, "x": "t", "model": "exp_decay", "shared": ["tau"], "datasets": [{"y": "A"}, {"y": "B", "label": "Second"}]})
+}
+
+#[test]
+fn a_global_fit_shares_parameters() {
+    let mut q = two_decays(9.0);
+    q["predict"] = json!([0]);
+    let r = ok("fit", q);
+    assert!((r["shared"]["tau"]["value"].as_f64().unwrap() - 9.0).abs() < 0.1, "{r}");
+    assert_eq!((&r["n_free"], &r["datasets"][1]["label"], &r["datasets"][0]["label"]), (&json!(5), &json!("Second"), &json!("A")));
+    assert!(r["datasets"][0]["params"].get("tau").is_none());
+    assert!((r["datasets"][1]["predict"][0]["y"].as_f64().unwrap() - 3.5).abs() < 0.05);
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    let r = ok("fit", two_decays(14.0));
+    assert!(r["warnings"].to_string().contains("do not agree"), "{r}");
+}
+
+#[test]
+fn global_fit_mistakes_are_explained() {
+    let with = |k: &str, v: Value| {
+        let mut q = two_decays(9.0);
+        q[k] = v;
+        err("fit", q)
+    };
+    assert_eq!(with("shared", json!(["tua"])).at.as_deref(), Some("shared[0]"));
+    assert_eq!(with("shared", json!([])).at.as_deref(), Some("shared"));
+    assert_eq!(with("datasets", json!([{"y": "A"}])).at.as_deref(), Some("datasets"));
+    assert_eq!(with("datasets", json!([])).at.as_deref(), Some("shared"));
+    assert_eq!(with("datasets", json!([{"y": "A"}, {"y": "Z"}])).at.as_deref(), Some("datasets[1].y"));
+    assert_eq!(with("datasets", json!([{"y": "A"}, {"y": "B", "params": {"tau": 3}}])).at.as_deref(), Some("datasets[1]"));
+    assert_eq!(err("fit", json!({"model": "linear"})).message, "missing field `data`");
+}

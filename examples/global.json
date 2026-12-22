@@ -1,0 +1,8 @@
+{
+  "data": "decays.csv",
+  "x": "Time",
+  "model": "biexp_decay",
+  "shared": ["tau1", "tau2"],
+  "datasets": [{"y": "Film A"}, {"y": "Film B"}, {"y": "Film C"}],
+  "output": "out/global.png"
+}
