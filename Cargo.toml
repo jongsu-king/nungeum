@@ -1,6 +1,6 @@
 [package]
 name = "nungeum"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Scientific graphing and data-analysis engine built to be driven by AI agents (JSON in, JSON + figures out)."
 license = "MIT"

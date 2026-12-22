@@ -359,7 +359,7 @@ Exit status: 0 done, 1 failed, 2 bad request.
 - Four X-ray diffraction scans: 43 of 50 peaks found by a separate analysis program were matched to within 0.05° with the default threshold. Weak peaks account for most of the rest.
 - Emission spectra, a temperature log, a Franck-Hertz sweep and an NMR spectrum were read and drawn, without reference values to compare.
 
-Version 0.1.0 is an early release. Check important results with a second program.
+This is an early release. Check important results with a second program.
 
 ## Limits
 
