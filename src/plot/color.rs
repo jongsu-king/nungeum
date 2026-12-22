@@ -206,6 +206,76 @@ pub fn palette(spec: Option<&Value>, n: usize) -> Result<Vec<Rgba>> {
     }
 }
 
+// Color maps at 33 even steps (viridis, plasma and inferno are public domain, CC0).
+const MAP_VIRIDIS: &[u32] = &[
+    0x440154, 0x470d60, 0x48186a, 0x482374, 0x472d7b, 0x453781, 0x424086, 0x3e4989, 0x3b528b, 0x375b8d, 0x33638d,
+    0x2f6b8e, 0x2c728e, 0x297a8e, 0x26828e, 0x23898e, 0x21918c, 0x1f988b, 0x1fa088, 0x22a785, 0x28ae80, 0x32b67a,
+    0x3fbc73, 0x4ec36b, 0x5ec962, 0x70cf57, 0x84d44b, 0x98d83e, 0xaddc30, 0xc2df23, 0xd8e219, 0xece51b, 0xfde725,
+];
+const MAP_PLASMA: &[u32] = &[
+    0x0d0887, 0x220690, 0x310597, 0x3f049c, 0x4c02a1, 0x5901a5, 0x6600a7, 0x7201a8, 0x7e03a8, 0x8a09a5, 0x9511a1,
+    0xa01a9c, 0xaa2395, 0xb32c8e, 0xbc3587, 0xc43e7f, 0xcc4778, 0xd35171, 0xda5a6a, 0xe06363, 0xe66c5c, 0xeb7655,
+    0xf0804e, 0xf58b47, 0xf89540, 0xfba139, 0xfdac33, 0xfeb82c, 0xfdc527, 0xfcd225, 0xf8df25, 0xf4ed27, 0xf0f921,
+];
+const MAP_INFERNO: &[u32] = &[
+    0x000004, 0x040312, 0x0b0724, 0x150b37, 0x210c4a, 0x2f0a5b, 0x3d0965, 0x4a0c6b, 0x57106e, 0x64156e, 0x71196e,
+    0x7d1e6d, 0x8a226a, 0x972766, 0xa32c61, 0xb0315b, 0xbc3754, 0xc73e4c, 0xd24644, 0xdb503b, 0xe45a31, 0xeb6628,
+    0xf1731d, 0xf68013, 0xf98e09, 0xfb9d07, 0xfcac11, 0xfbbc21, 0xf9cb35, 0xf5db4c, 0xf2ea69, 0xf3f68a, 0xfcffa4,
+];
+const MAP_COOLWARM: &[u32] = &[
+    0x3b4cc0, 0x445acc, 0x4e68d8, 0x5875e1, 0x6282ea, 0x6c8ff1, 0x779af7, 0x82a6fb, 0x8db0fe, 0x98b9ff, 0xa3c2fe,
+    0xaec9fc, 0xb9d0f9, 0xc3d5f4, 0xccd9ed, 0xd5dbe5, 0xdddcdc, 0xe5d8d1, 0xecd3c5, 0xf1ccb8, 0xf5c4ac, 0xf7ba9f,
+    0xf7b093, 0xf6a586, 0xf4987a, 0xf08b6e, 0xeb7d62, 0xe46e56, 0xdd5f4b, 0xd44e41, 0xca3b37, 0xbe242e, 0xb40426,
+];
+
+/// Color between the stops of a map, `t` from 0 to 1.
+pub fn sample_map(stops: &[Rgba], t: f64) -> Rgba {
+    let t = t.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let i = (t.floor() as usize).min(stops.len() - 2);
+    let f = t - i as f64;
+    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round() as u8;
+    let (a, b) = (stops[i], stops[i + 1]);
+    Rgba::rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+}
+
+const MAP_NAMES: &[&str] = &["viridis", "plasma", "inferno", "grayscale", "coolwarm"];
+
+/// The stops of a color map, its name, and whether it has a neutral middle.
+pub fn colormap(spec: Option<&Value>) -> Result<(Vec<Rgba>, String, bool)> {
+    let bad = || NgError::new("spec", "`colormap` must be the name of a color map or a list of at least two colors");
+    match spec {
+        None | Some(Value::Null) => Ok((MAP_VIRIDIS.iter().map(|v| from_u32(*v)).collect(), "viridis".into(), false)),
+        Some(Value::String(s)) => {
+            let l = s.to_lowercase().replace('_', "-");
+            let (name, reversed) = l.strip_suffix("-r").map(|n| (n, true)).unwrap_or((&l, false));
+            let stops: &[u32] = match name {
+                "viridis" => MAP_VIRIDIS,
+                "plasma" => MAP_PLASMA,
+                "inferno" => MAP_INFERNO,
+                "grayscale" | "greyscale" | "gray" | "grey" => &[0x000000, 0xffffff],
+                "coolwarm" => MAP_COOLWARM,
+                other => {
+                    let names: Vec<String> = MAP_NAMES.iter().map(|s| s.to_string()).collect();
+                    return Err(NgError::new("spec", format!("unknown color map '{other}'")).hint(choices_hint(other, "color maps", &names)));
+                }
+            };
+            let mut v: Vec<Rgba> = stops.iter().map(|v| from_u32(*v)).collect();
+            if reversed {
+                v.reverse();
+            }
+            Ok((v, l.clone(), name == "coolwarm"))
+        }
+        Some(Value::Array(a)) if a.len() >= 2 => {
+            let v: Vec<Rgba> = a.iter().map(|c| c.as_str().ok_or_else(bad).and_then(|c| parse_color(c, &[]))).collect::<Result<_>>()?;
+            if v.iter().any(|c| c.a < 1.0) {
+                return Err(NgError::new("spec", "the colors of a `colormap` must be opaque"));
+            }
+            Ok((v, "custom".into(), false))
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

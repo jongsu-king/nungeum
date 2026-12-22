@@ -6,7 +6,7 @@
 //! `sheet` and `range`.
 
 use crate::error::{NgError, Result, choices_hint};
-use crate::table::{ColData, Column, FormatInfo, ReadOptions, SheetRef, Table, is_missing, parse_num, split_unit, strip_unit_brackets, unique_names};
+use crate::table::{ColData, Column, FormatInfo, ReadOptions, SheetRef, Table, is_missing, numbers_as_names, parse_num, split_unit, strip_unit_brackets, unique_names};
 use calamine::{Data, Ods, Range, Reader, SheetType, SheetVisible, Sheets, Xls, Xlsb, Xlsx, open_workbook_from_rs};
 use std::io::Cursor;
 
@@ -483,12 +483,23 @@ fn build(g: &Grid, b: &Block, opts: &ReadOptions) -> Result<Table> {
     let mut t = Table::default();
     let ncol = b.cols.len();
     let mut rows = b.rows.clone();
+    let cell = |r: usize| -> Vec<String> { b.cols.iter().map(|&c| text(g.cell(r, c))).collect() };
+    // A matrix with an empty corner: its first row holds the column names.
+    let corner = opts.header.is_none() && rows.len() > 3 && b.cols.len() >= 3 && {
+        let first = |r: usize| g.kind(r, b.cols[0]) == Kind::Blank;
+        first(rows[0]) && !rows[1..4].iter().any(|&r| first(r)) && numbers_as_names(&cell(rows[0]), false)
+    };
+    let corner = corner.then(|| rows.remove(0));
 
     // --- header rows, from the row above the data upwards.
     let mut head: Vec<usize> = Vec::new();
     if opts.header != Some(false) {
         let mut r = rows[0];
-        while r > b.region_top && head.len() < 3 {
+        if corner.is_some() {
+            head.extend(corner);
+            t.notes.push("the first row, with an empty corner, was taken as column names".to_string());
+        }
+        while corner.is_none() && r > b.region_top && head.len() < 3 {
             r -= 1;
             let (mut num, mut txt) = (0, 0);
             for &c in &b.cols {
@@ -500,17 +511,19 @@ fn build(g: &Grid, b: &Block, opts: &ReadOptions) -> Result<Table> {
             }
             let full = (num + txt) * 10 >= ncol * 6;
             // "T | 100 | 200 | 300": names that are numbers, after one that is not.
-            let numbers_as_names = head.is_empty() && ncol >= 3 && txt > 0 && num > txt;
-            if !(full && (txt >= num.max(1) || numbers_as_names)) {
+            let by_number = head.is_empty() && numbers_as_names(&cell(r), false);
+            if !(full && (txt >= num.max(1) || by_number)) {
                 break;
             }
             head.insert(0, r);
+            if by_number {
+                t.notes.push("the numbers in the row above the data were taken as column names".to_string());
+            }
         }
         if head.is_empty() && opts.header == Some(true) && rows.len() > 1 {
             head.push(rows.remove(0));
         }
     }
-    let cell = |r: usize| -> Vec<String> { b.cols.iter().map(|&c| text(g.cell(r, c))).collect() };
     let split = |s: &String| split_unit(s);
     // Second row: units, unless it reads like names ("Sample A" over "V (V)").
     let units_row = |r: usize| cell(r).iter().all(|s| s.chars().count() <= 14 && split(s).1.is_none());
@@ -744,6 +757,10 @@ mod tests {
         let t = read(&[vec![s("T"), n(100.0), n(200.0), n(300.0)], vec![n(1.0), n(5.0), n(6.0), n(7.0)], vec![n(2.0), n(5.5), n(6.5), n(7.5)]]);
         assert_eq!(t.names(), ["T", "100", "200", "300"]);
         assert_eq!(t.n_rows(), 2);
+        let mut m = vec![vec![E, n(100.0), n(200.0), n(300.0)]];
+        m.extend((0..4).map(|i| vec![n(i as f64), n(5.0), n(6.0), n(7.0)]));
+        let t = read(&m);
+        assert_eq!((t.names().join(" "), t.n_rows()), ("c1 100 200 300".into(), 4));
     }
 
     #[test]

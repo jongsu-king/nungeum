@@ -672,6 +672,14 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
     if opts.header == Some(true) && start == 0 && body.len() > 1 {
         start = 1;
     }
+    // A matrix whose column names are numbers: ",100,200,300" over "0.1,5,6,7".
+    if opts.header.is_none() && any_numeric && body.len() > start + 3 {
+        let f = split_line(body[start].text, delim);
+        let corner = |l: &Line| split_line(l.text, delim).first().is_some_and(|s| is_missing(s));
+        if f.len() == ncol && f[0].is_empty() && numbers_as_names(&f, decimal_comma) && !body[start + 1..start + 4].iter().any(|l| corner(l)) {
+            start += 1;
+        }
+    }
 
     // --- lines just above that carry the same columns plus more to the right.
     let wide_row = |l: &Line| -> Option<Vec<String>> {
@@ -748,8 +756,14 @@ pub fn parse_text(content: &str, opts: &ReadOptions) -> Result<Table> {
                 cut.truncate(ncol);
                 cut
             } else {
-                let Some(fields) = header_fields(text, delim, ncol) else { break };
-                fields
+                match header_fields(text, delim, ncol) {
+                    Some(fields) => fields,
+                    None if header_block.is_empty() && cut.len() == ncol && numbers_as_names(&cut, decimal_comma) => {
+                        t.notes.push("the numbers in the row above the data were taken as column names".to_string());
+                        cut
+                    }
+                    None => break,
+                }
             };
             // A comment line counts as a header only directly above the data.
             if l.comment && !header_block.is_empty() {
@@ -971,6 +985,15 @@ fn header_fields(text: &str, delim: Delim, ncol: usize) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// "T, 100, 200, 300": a corner that is text or empty, then rising or falling numbers.
+pub(crate) fn numbers_as_names(f: &[String], decimal_comma: bool) -> bool {
+    let v: Vec<f64> = f.iter().skip(1).filter_map(|s| parse_num(s, decimal_comma)).filter(|v| v.is_finite()).collect();
+    let corner = f.first().is_some_and(|s| s.is_empty() || parse_num(s, decimal_comma).is_none());
+    // With nothing written in the corner, two numbers in order are too weak a sign.
+    let least = if f.first().is_some_and(|s| s.is_empty()) { 4 } else { 3 };
+    corner && f.len() >= least && v.len() + 1 == f.len() && (v.windows(2).all(|w| w[1] > w[0]) || v.windows(2).all(|w| w[1] < w[0]))
 }
 
 fn split_wide(text: &str) -> Vec<String> {
@@ -1400,6 +1423,19 @@ mod tests {
         let y2 = t.num("y2").unwrap();
         assert_eq!(&y2[..3], [20.0, 21.0, 22.0]);
         assert!(y2[3].is_nan());
+    }
+
+    #[test]
+    fn matrix_with_numbers_as_column_names() {
+        for corner in ["T", ""] {
+            let t = read(&format!("{corner},100,200,300\n0,5,6,7\n1,5,6,8\n2,5,6,9\n3,5,6,9\n"));
+            assert_eq!(t.names()[1..], ["100", "200", "300"], "{corner}");
+            assert_eq!(t.n_rows(), 4);
+            assert!(!t.notes.is_empty());
+        }
+        // A missing first value in a file without a header is not a corner.
+        let t = read(",3,1\n1,5,6\n2,5,6\n3,5,6\n4,5,6\n");
+        assert_eq!(t.n_rows(), 5);
     }
 
     #[test]

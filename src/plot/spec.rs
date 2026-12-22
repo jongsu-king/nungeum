@@ -236,6 +236,8 @@ pub enum SeriesKind {
     Histogram,
     /// A curve from `expr` in x over `range`.
     Function,
+    /// Colored cells: the value `z` on a grid of `x` and `y`, with a color bar.
+    Heatmap,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
@@ -299,6 +301,22 @@ pub struct SeriesSpec {
     pub x: Option<ColRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<ColRef>,
+    /// Values of a `heatmap`: a column (one row per point), `"*"` or a list of
+    /// columns whose names are the positions along the other axis, or a matrix
+    /// `[[…], […]]` with one inner array per y.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<ColRef>,
+    /// Colors of a `heatmap`: `viridis` (default), `plasma`, `inferno`, `grayscale`,
+    /// `coolwarm` (for values on both sides of zero), any with `-r` for reversed,
+    /// or a list of colors from low to high.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colormap: Option<Value>,
+    /// `false` leaves out the color bar of a `heatmap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colorbar: Option<bool>,
+    /// Write the value into each cell of a `heatmap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_values: Option<bool>,
     /// Vertical error bars (± this), and the uncertainties used by `fit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yerr: Option<ColRef>,
@@ -540,6 +558,9 @@ pub struct PanelSpec {
     /// Second y axis on the right, used by series with `"axis": "y2"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y2: Option<Short<AxisSpec>>,
+    /// Color scale of a heatmap: label, `min`, `max`, `scale`: "log", ticks and format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<Short<AxisSpec>>,
     #[serde(default)]
     pub series: Vec<SeriesSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -612,6 +633,9 @@ pub struct FigureSpec {
     pub y: Option<Short<AxisSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y2: Option<Short<AxisSpec>>,
+    /// Color scale of a heatmap: label, `min`, `max`, `scale`: "log", ticks and format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<Short<AxisSpec>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series: Vec<SeriesSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

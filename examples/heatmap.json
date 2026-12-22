@@ -1,0 +1,25 @@
+{
+  "preset": "double",
+  "height": 70,
+  "layout": {"cols": 2, "tags": true},
+  "panels": [
+    {
+      "x": "Wavelength (nm)",
+      "y": "Time (ns)",
+      "z": "PL intensity (a.u.)",
+      "series": [{"type": "heatmap", "data": "map.csv", "x": "Wavelength", "z": "*"}]
+    },
+    {
+      "x": "Annealing temperature",
+      "y": "Additive",
+      "z": {"label": "Change in PCE (%)", "format": ".1f"},
+      "series": [{
+        "type": "heatmap", "colormap": "coolwarm", "show_values": true,
+        "x": ["90 \u00b0C", "100 \u00b0C", "110 \u00b0C", "120 \u00b0C"],
+        "y": ["None", "Low", "Medium", "High"],
+        "z": [[-1.8, -0.6, 0.0, -0.9], [-0.9, 0.7, 1.4, 0.3], [-0.2, 1.6, 2.7, 0.8], [-1.1, 0.4, null, -2.1]]
+      }]
+    }
+  ],
+  "output": ["out/heatmap.png", "out/heatmap.pdf", "out/heatmap.svg"]
+}

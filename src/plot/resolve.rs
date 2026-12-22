@@ -288,9 +288,10 @@ pub struct RS {
     pub func: Option<(Expr, Option<[f64; 2]>, usize)>,
     pub bar_width: f64,
     pub hist: Option<Value>,
+    pub map: Option<super::heat::HeatMap>,
 }
 
-fn values_to_column(name: &str, v: &[Value], at: &str) -> Result<Column> {
+pub(super) fn values_to_column(name: &str, v: &[Value], at: &str) -> Result<Column> {
     let numeric = v.iter().all(|x| x.is_number() || x.is_null());
     let data = if numeric {
         ColData::Num(v.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect())
@@ -311,7 +312,7 @@ fn values_to_column(name: &str, v: &[Value], at: &str) -> Result<Column> {
 }
 
 /// Make `r` a column of the working table and return its name.
-fn bind(wt: &mut Table, r: &ColRef, role: &str, had_data: bool) -> Result<String> {
+pub(super) fn bind(wt: &mut Table, r: &ColRef, role: &str, had_data: bool) -> Result<String> {
     match r {
         ColRef::Name(n) => {
             if !had_data {
@@ -375,8 +376,17 @@ pub struct SeriesCtx<'a> {
 
 pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, slot: &mut usize, diags: &mut Vec<Diag>, panel: usize) -> Result<RS> {
     let style = cx.style;
+    let is_map = ss.kind == SeriesKind::Heatmap;
+    if !is_map {
+        for (n, set) in [("z", ss.z.is_some()), ("colormap", ss.colormap.is_some()), ("colorbar", ss.colorbar.is_some()), ("show_values", ss.show_values.is_some())] {
+            if set {
+                return Err(NgError::new("spec", format!("`{n}` belongs to a series of type \"heatmap\"")).at(n));
+            }
+        }
+    }
     // --- look
     let color = match &ss.color {
+        None if is_map => Rgba::BLACK,
         Some(c) => color::parse_color(c, cx.palette).map_err(|e| e.at("color"))?,
         None => {
             let c = cx.palette[*slot % cx.palette.len()];
@@ -441,9 +451,19 @@ pub fn resolve_series(ss: &SeriesSpec, store: &mut DataStore, cx: &SeriesCtx, sl
         func: None,
         bar_width: ss.bar_width.unwrap_or(0.8),
         hist: None,
+        map: None,
     };
     if !(rs.bar_width > 0.0 && rs.bar_width <= 1.0) {
         return Err(NgError::new("spec", "`bar_width` must be above 0 and at most 1").at("bar_width"));
+    }
+
+    if is_map {
+        let r = super::heat::resolve(ss, store, diags, panel)?;
+        (rs.xlabel, rs.ylabel) = (r.xlabel, r.ylabel);
+        rs.label = None; // names the color bar, not a legend entry
+        rs.notes = r.map.notes.clone();
+        rs.map = Some(r.map);
+        return Ok(rs);
     }
 
     // --- a curve from a formula needs no data

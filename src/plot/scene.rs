@@ -100,6 +100,8 @@ impl TextItem {
 pub enum Item {
     Path { d: String, stroke: Option<Stroke>, fill: Option<Rgba>, clip: Option<usize> },
     Text(TextItem),
+    /// Heat map cells: one path per color, drawn without smoothing so that cells meet exactly.
+    Cells { layers: Vec<(Rgba, String)>, clip: Option<usize> },
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +152,10 @@ impl PathData {
     }
     pub fn rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) -> &mut Self {
         self.move_to(x0, y0).line_to(x1, y0).line_to(x1, y1).line_to(x0, y1).close()
+    }
+    /// A rectangle in the shortest form, for maps with many cells.
+    pub fn cell(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        self.d.push_str(&format!("M{} {}H{}V{}H{}Z", n(x0), n(y0), n(x1), n(y1), n(x0)));
     }
     pub fn circle(&mut self, cx: f64, cy: f64, r: f64) -> &mut Self {
         self.d.push_str(&format!(
@@ -347,6 +353,17 @@ impl Scene {
                         s.push_str(&format!(" clip-path=\"url(#clip{c})\""));
                     }
                     s.push_str("/>\n");
+                }
+                Item::Cells { layers, clip } => {
+                    s.push_str("<g shape-rendering=\"crispEdges\"");
+                    if let Some(c) = clip {
+                        s.push_str(&format!(" clip-path=\"url(#clip{c})\""));
+                    }
+                    s.push_str(">\n");
+                    for (c, d) in layers {
+                        s.push_str(&format!("<path fill=\"{}\" d=\"{d}\"/>\n", c.hex()));
+                    }
+                    s.push_str("</g>\n");
                 }
                 Item::Text(t) => {
                     if t.runs.iter().all(|r| r.text.is_empty()) {

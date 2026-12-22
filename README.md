@@ -168,8 +168,40 @@ Data can also be given in the request: `{"columns": {"x": [1, 2, 3], "y": [2.1, 
 | `band` | Filled band | `ymin`, `ymax` |
 | `histogram` | Histogram | `x`, `bins`, `density` |
 | `function` | Curve from a formula in x | `expr`, `range` |
+| `heatmap` | Colored cells with a color bar | `x`, `y`, `z`, `colormap` |
 
-All series accept `label`, `color`, `line_width`, `opacity`, `axis` (`"y2"` for a second y axis), `scale`, `offset` (for stacked spectra) and `transform` ([data steps](#data-steps)).
+All series except `heatmap` accept `label`, `color`, `line_width`, `opacity`, `axis` (`"y2"` for a second y axis), `scale`, `offset` (for stacked spectra) and `transform` ([data steps](#data-steps)).
+
+### Heat maps
+
+![Two heat maps](docs/heatmap.png)
+
+*[examples/heatmap.json](examples/heatmap.json), synthetic data*
+
+```json
+{
+  "x": "Wavelength (nm)",
+  "y": "Time (ns)",
+  "z": {"label": "PL intensity (a.u.)", "min": 0, "max": 1},
+  "series": [{"type": "heatmap", "data": "map.csv", "x": "Wavelength", "z": "*"}],
+  "output": "out/map.png"
+}
+```
+
+The values can come in three forms:
+
+| Data | Request |
+|---|---|
+| One row per point | `"x": "T", "y": "V", "z": "I"` |
+| A table whose column names are positions (`0 ns`, `2 ns`, …) | `"x": "Wavelength", "z": "*"`, or `"y"` instead of `"x"` if the names belong on x |
+| A matrix in the request, one inner array per y | `"x": [1, 2, 3], "y": [10, 20], "z": [[1, 2, 3], [4, null, 6]]` |
+
+- `z` beside `x` and `y` is the color scale: `label`, `min`, `max`, `scale` (`"log"`), ticks and `format`.
+- `colormap` is `viridis` (default), `plasma`, `inferno`, `grayscale` or `coolwarm`, reversed with `-r`, or a list of colors. `coolwarm` is centered on zero when the values have both signs.
+- `show_values` writes the number into each cell. `colorbar: false` leaves out the bar.
+- Text positions become categories. Cells of an uneven grid meet halfway between points. Empty cells stay blank, and values at the same point are averaged; the report says so.
+- Nothing is interpolated: scattered points that do not form a grid give a warning.
+- Lines, points and annotations can be drawn on top.
 
 ### Axes
 
@@ -388,7 +420,8 @@ This is an early release. Check important results with a second program.
 
 ## Limits
 
-- No contour plots, heat maps or 3D.
+- No contour plots or 3D, and no interpolation of scattered points onto a grid.
+- One heat map per panel.
 - Spreadsheets are read, not written; results are saved as CSV.
 - `.xlsb` files are read by the same library but were not tested here.
 - No fit with parameters shared across datasets.

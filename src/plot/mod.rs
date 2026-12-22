@@ -1,6 +1,7 @@
 //! Figures: from a `FigureSpec` to a laid-out scene and a report about it.
 
 pub mod color;
+pub mod heat;
 pub mod lint;
 pub mod render;
 pub mod resolve;
@@ -126,11 +127,13 @@ struct Ext {
     lo_pos: f64,
     /// Bars and areas stand on zero, so zero belongs on the axis.
     zero: bool,
+    /// A heat map fills the axes to the edge.
+    tight: bool,
 }
 
 impl Ext {
     fn new() -> Ext {
-        Ext { lo: f64::INFINITY, hi: f64::NEG_INFINITY, lo_pos: f64::INFINITY, zero: false }
+        Ext { lo: f64::INFINITY, hi: f64::NEG_INFINITY, lo_pos: f64::INFINITY, zero: false, tight: false }
     }
     fn add(&mut self, v: f64) {
         if v.is_finite() {
@@ -146,11 +149,13 @@ impl Ext {
         self.hi = self.hi.max(o.hi);
         self.lo_pos = self.lo_pos.min(o.lo_pos);
         self.zero |= o.zero;
+        self.tight |= o.tight;
     }
 }
 
 fn axis_range(e: &Ext, a: &AxisSpec, pad: f64, headroom: f64, at: &str) -> Result<(f64, f64)> {
     let log = a.scale == Some(Scale::Log);
+    let pad = if e.tight { 0.0 } else { pad };
     for v in [a.min, a.max].into_iter().flatten() {
         if !v.is_finite() || (log && v <= 0.0) {
             return Err(NgError::new("spec", format!("axis limit {v} is not possible on a {} axis", if log { "log" } else { "linear" })).at(at));
@@ -221,6 +226,8 @@ struct Panel {
     x: Ax,
     y: Ax,
     y2: Option<Ax>,
+    /// Color scale of a heat map.
+    z: Option<Ax>,
     row: usize,
     col: usize,
     rowspan: usize,
@@ -244,6 +251,21 @@ impl Panel {
     }
     fn py(&self, y: f64, y2: bool) -> f64 {
         self.r[3] - self.yax(y2).frac(y) * (self.r[3] - self.r[1])
+    }
+    fn map(&self) -> Option<&heat::HeatMap> {
+        self.rs.iter().find_map(|s| s.map.as_ref())
+    }
+    /// Map color under a point of the page.
+    fn under(&self, q: (f64, f64)) -> Option<Rgba> {
+        let (m, z) = (self.map()?, self.z.as_ref()?);
+        let back = |a: &Ax, f: f64| {
+            let f = if a.spec.invert == Some(true) { 1.0 - f } else { f };
+            if a.log { a.lo * (a.hi / a.lo).powf(f) } else { a.lo + f * (a.hi - a.lo) }
+        };
+        let x = back(&self.x, (q.0 - self.r[0]) / (self.r[2] - self.r[0]));
+        let y = back(&self.y, (self.r[3] - q.1) / (self.r[3] - self.r[1]));
+        let t = z.frac(m.value_at(x, y)?);
+        t.is_finite().then(|| color::sample_map(&m.cmap, t))
     }
     /// Pixel position of an annotation point.
     fn at(&self, x: f64, y: f64, c: Coords) -> (f64, f64) {
@@ -347,6 +369,10 @@ fn arrange_bars(rs: &mut [RS]) -> Result<Option<Vec<String>>> {
 fn x_extent(rs: &[RS]) -> Ext {
     let mut e = Ext::new();
     for s in rs {
+        if let Some(m) = &s.map {
+            m.xe.iter().for_each(|v| e.add(*v));
+            e.tight = true;
+        }
         if let Some((_, r, _)) = &s.func {
             r.iter().flatten().for_each(|v| e.add(*v));
             continue;
@@ -379,6 +405,10 @@ fn y_extent(rs: &[RS], y2: bool, xa: &AxisSpec) -> Ext {
     for s in rs.iter().filter(|s| s.y2 == y2) {
         if matches!(s.kind, SeriesKind::Bar | SeriesKind::Histogram | SeriesKind::Area) {
             e.zero = true;
+        }
+        if let Some(m) = &s.map {
+            m.ye.iter().for_each(|v| e.add(*v));
+            e.tight = true;
         }
         for (i, x) in s.x.iter().enumerate() {
             if !inside(*x) {
@@ -579,14 +609,15 @@ fn panel_specs(spec: &FigureSpec) -> Result<Vec<PanelSpec>> {
             x: spec.x.clone(),
             y: spec.y.clone(),
             y2: spec.y2.clone(),
+            z: spec.z.clone(),
             series: spec.series.clone(),
             legend: spec.legend.clone(),
             annotations: spec.annotations.clone(),
             ..Default::default()
         }]);
     }
-    if !spec.series.is_empty() || !spec.annotations.is_empty() || spec.x.is_some() || spec.y.is_some() || spec.y2.is_some() || spec.legend.is_some() {
-        return Err(NgError::new("spec", "with `panels`, the fields `x`, `y`, `y2`, `series`, `legend` and `annotations` belong inside each panel")
+    if !spec.series.is_empty() || !spec.annotations.is_empty() || spec.x.is_some() || spec.y.is_some() || spec.y2.is_some() || spec.z.is_some() || spec.legend.is_some() {
+        return Err(NgError::new("spec", "with `panels`, the fields `x`, `y`, `y2`, `z`, `series`, `legend` and `annotations` belong inside each panel")
             .hint("move them into the entries of `panels`"));
     }
     Ok(spec.panels.clone())
@@ -601,7 +632,10 @@ fn make_axis(s: Option<&Short<AxisSpec>>, default_label: Option<String>) -> Ax {
 pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
     let specs = panel_specs(spec)?;
     let (rows, cols) = resolve::grid_shape(spec, specs.len());
-    let (st, cv) = resolve::resolve_style(spec, rows, cols)?;
+    let (mut st, cv) = resolve::resolve_style(spec, rows, cols)?;
+    if spec.style.as_ref().is_none_or(|s| s.tick_direction.is_none()) && specs.iter().flat_map(|p| &p.series).any(|s| s.kind == SeriesKind::Heatmap) {
+        st.tick_out = true; // ticks inside would disappear against the colors
+    }
     let lay = spec.layout.clone().unwrap_or_default();
     let mut store = DataStore::new(spec, base)?;
     let mut diags: Vec<Diag> = Vec::new();
@@ -611,7 +645,7 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
 
     for (pi, ps) in specs.iter().enumerate() {
         let at = if spec.panels.is_empty() { String::new() } else { format!("panels[{pi}].") };
-        let auto = ps.series.iter().filter(|s| s.color.is_none()).count();
+        let auto = ps.series.iter().filter(|s| s.color.is_none() && s.kind != SeriesKind::Heatmap).count();
         let pal = color::palette(st.palette.as_ref(), auto).map_err(|e| e.at("style.palette"))?;
         let xspec = ps.x.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let mut slot = 0;
@@ -631,6 +665,24 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
         if cats.is_some() && xspec.scale == Some(Scale::Log) {
             return Err(NgError::new("spec", "a category axis cannot be logarithmic").at(format!("{at}x.scale")));
         }
+        let yspec = ps.y.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        if rs.iter().filter(|s| s.map.is_some()).count() > 1 {
+            return Err(NgError::new("spec", "a panel can hold one heatmap").hint("put each heatmap in its own entry of `panels`").at(format!("{at}series")));
+        }
+        for (i, s) in rs.iter_mut().enumerate() {
+            if let Some(m) = &mut s.map {
+                m.set_borders(xspec.scale == Some(Scale::Log), yspec.scale == Some(Scale::Log)).map_err(|mut e| {
+                    let inner = e.at.take().unwrap_or(format!("series[{i}]"));
+                    e.at(format!("{at}{inner}"))
+                })?;
+            }
+        }
+        let map = rs.iter().find_map(|s| s.map.as_ref());
+        if cats.is_some() && map.is_some() {
+            return Err(NgError::new("spec", "bars and a heatmap cannot share a panel").at(format!("{at}series")));
+        }
+        let cats = cats.or_else(|| map.and_then(|m| m.xcats.clone()));
+        let ycats = map.and_then(|m| m.ycats.clone());
         let ex = x_extent(&rs);
         sample_functions(&mut rs, &xspec, &ex, &at)?;
 
@@ -641,14 +693,20 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
             if v.len() == 1 { v.pop() } else { None }
         };
         let mut x = make_axis(ps.x.as_ref(), first(&|s| s.xlabel.clone(), None));
-        let y = make_axis(ps.y.as_ref(), first(&|s| s.ylabel.clone(), Some(false)));
+        let mut y = make_axis(ps.y.as_ref(), first(&|s| s.ylabel.clone(), Some(false)));
         let has_y2 = rs.iter().any(|s| s.y2);
         if ps.y2.is_some() && !has_y2 {
             diags.push(Diag::warn("unused_y2", "`y2` is set but no series uses it; add \"axis\": \"y2\" to a series").panel(pi));
         }
         let y2 = has_y2.then(|| make_axis(ps.y2.as_ref(), first(&|s| s.ylabel.clone(), Some(true))));
         x.cats = cats;
-        for (name, a) in [("x", Some(&x)), ("y", Some(&y)), ("y2", y2.as_ref())] {
+        if ycats.is_some() {
+            y.cats = ycats;
+            // Names read from the top down, like the rows of a table.
+            y.spec.invert = Some(!y.spec.invert.unwrap_or(false));
+        }
+        let z = color_axis(ps.z.as_ref(), &rs, &x.spec, &y.spec, &at, &mut diags, pi)?;
+        for (name, a) in [("x", Some(&x)), ("y", Some(&y)), ("y2", y2.as_ref()), ("z", z.as_ref().filter(|_| map_has_bar(&rs)))] {
             let Some(a) = a else { continue };
             for w in text::parse_markup(&a.label).1 {
                 diags.push(Diag::warn("markup", w).panel(pi));
@@ -656,7 +714,7 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
             if a.label.trim().is_empty() && !rs.is_empty() {
                 diags.push(Diag::warn("no_axis_label", format!("the {name} axis has no label; set `{name}` to a title with its unit")).panel(pi));
             }
-            if a.log {
+            if a.log && name != "z" {
                 let bad = rs.iter().filter(|s| name == "x" || s.y2 == (name == "y2")).flat_map(|s| if name == "x" { s.x.iter() } else { s.y.iter() }).filter(|v| **v <= 0.0).count();
                 if bad > 0 {
                     diags.push(Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero cannot be shown on the log {name} axis and are left out")).panel(pi));
@@ -690,9 +748,9 @@ pub fn build(spec: &FigureSpec, base: Option<&Path>) -> Result<Figure> {
             }
         }
         let e = entries(&rs, &ps.annotations, &st, &pal).map_err(|e| e.at(format!("{at}annotations")))?;
-        check_series(&rs, &st, &mut diags, pi);
+        check_series(&rs, &st, ps.legend.as_ref().is_some_and(|l| l.0.show == Some(false)), &mut diags, pi);
         let tag = ps.tag.clone().or_else(|| lay.tags.unwrap_or(false).then(|| ((b'a' + (pi % 26) as u8) as char).to_string()));
-        panels.push(Panel { spec: ps.clone(), rs, x, y, y2, row, col, rowspan, colspan, tag, legend: ps.legend.as_ref().map(|l| l.0.clone()).unwrap_or_default(), entries: e, fit_text, r: [0.0; 4], m: [0.0; 4] });
+        panels.push(Panel { spec: ps.clone(), rs, x, y, y2, z, row, col, rowspan, colspan, tag, legend: ps.legend.as_ref().map(|l| l.0.clone()).unwrap_or_default(), entries: e, fit_text, r: [0.0; 4], m: [0.0; 4] });
         pals.push(pal);
     }
 
@@ -757,8 +815,16 @@ fn bridged_gap(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
         .map(|i| (x[i - 1], x[i]))
 }
 
-fn check_series(rs: &[RS], st: &Style, diags: &mut Vec<Diag>, pi: usize) {
+fn check_series(rs: &[RS], st: &Style, hidden_legend: bool, diags: &mut Vec<Diag>, pi: usize) {
     for (i, s) in rs.iter().enumerate() {
+        if let Some(m) = &s.map {
+            for (name, v, c) in [("x", &m.xs, &m.xcats), ("y", &m.ys, &m.ycats)] {
+                if let (None, Some((a, b))) = (c, bridged_gap(v, &vec![0.0; v.len()])) {
+                    diags.push(Diag::warn("gap_in_data", format!("there are no points between {name} = {} and {}; the heatmap cells beside that gap are stretched across it", sig(a, 6), sig(b, 6))).panel(pi));
+                }
+            }
+            continue;
+        }
         if s.missing > 0 && s.missing == s.x.len() {
             diags.push(Diag::warn("nothing_to_draw", format!("every point of series {i} is missing or non-finite, so nothing is drawn")).panel(pi));
         } else if s.missing > 0 {
@@ -770,7 +836,11 @@ fn check_series(rs: &[RS], st: &Style, diags: &mut Vec<Diag>, pi: usize) {
             }
         }
         let bg = if st.bg.is_none() { Rgba::WHITE } else { st.bg };
-        if s.color.contrast(&bg) < 1.5 && s.kind != SeriesKind::Band {
+        if s.color.contrast(&bg) < 1.5 && s.kind != SeriesKind::Band && rs.iter().any(|s| s.map.is_some()) {
+            if s.label.is_some() && !hidden_legend {
+                diags.push(Diag::warn("low_contrast", format!("series {i} ({}) cannot be seen in the legend, which has a light background; choose a stronger color, or set `legend` to false and name the series with a `text` annotation", s.color.hex())).panel(pi));
+            }
+        } else if s.color.contrast(&bg) < 1.5 && s.kind != SeriesKind::Band {
             diags.push(Diag::warn("low_contrast", format!("series {i} ({}) is hard to see on the background", s.color.hex())).panel(pi));
         }
         for (j, o) in rs.iter().enumerate().take(i) {
@@ -779,7 +849,7 @@ fn check_series(rs: &[RS], st: &Style, diags: &mut Vec<Diag>, pi: usize) {
             }
         }
     }
-    let drawn = rs.iter().filter(|s| s.kind != SeriesKind::Band).count();
+    let drawn = rs.iter().filter(|s| !matches!(s.kind, SeriesKind::Band | SeriesKind::Heatmap)).count();
     if drawn > 1 && rs.iter().all(|s| s.label.is_none()) {
         diags.push(Diag::warn("no_legend", format!("{drawn} series but none has a `label`, so there is no legend to tell them apart")).panel(pi));
     }
@@ -812,9 +882,13 @@ fn set_ranges(panels: &mut [Panel], lay: &LayoutSpec, head: &[f64]) -> Result<()
             p.y.show_labels = !(0..place.len()).any(|j| place[j].0 == place[i].0 && place[j].1 < place[i].1);
         }
         if let Some(c) = &p.x.cats {
-            (p.x.lo, p.x.hi) = (p.x.spec.min.unwrap_or(-0.6), p.x.spec.max.unwrap_or(c.len() as f64 - 0.4));
+            let g = if a.tight { 0.5 } else { 0.6 };
+            (p.x.lo, p.x.hi) = (p.x.spec.min.unwrap_or(-g), p.x.spec.max.unwrap_or(c.len() as f64 - 1.0 + g));
         } else {
             (p.x.lo, p.x.hi) = axis_range(&a, &p.x.spec, 0.03, 0.0, &format!("{at}x"))?;
+        }
+        if b.tight {
+            h = 0.0; // no blank strip above a map
         }
         (p.y.lo, p.y.hi) = axis_range(&b, &p.y.spec, 0.05, h, &format!("{at}y"))?;
         if let Some(y2) = &mut p.y2 {
@@ -862,13 +936,10 @@ fn layout(panels: &mut [Panel], spec: &FigureSpec, st: &Style, cv: &Canvas, lay:
             if let Some(y2) = &mut p.y2 {
                 y2.update_ticks(h, st, false).map_err(at)?;
             }
-            let yside = |a: &Ax| -> f64 {
-                if !a.show_labels {
-                    return 0.0;
-                }
-                let wmax = a.runs.iter().map(|r| text::width(r, fs)).fold(0.0, f64::max);
-                out + 0.45 * fs + wmax + if a.label.is_empty() { 0.0 } else { 0.6 * fs + st.label_fs }
-            };
+            let yside = |a: &Ax| y_side(a, st);
+            if let Some(z) = &mut p.z {
+                z.update_ticks(h, st, false).map_err(at)?;
+            }
             // Half of the outermost x labels can stick out past the axis.
             let (mut l_over, mut r_over) = (0.0f64, 0.0f64);
             if p.x.show_labels {
@@ -880,14 +951,18 @@ fn layout(panels: &mut [Panel], spec: &FigureSpec, st: &Style, cv: &Canvas, lay:
                 }
             }
             let left = yside(&p.y).max(l_over);
-            let mut right = p.y2.as_ref().map(yside).unwrap_or(0.0).max(r_over);
+            let mut right = p.y2.as_ref().map(yside).unwrap_or(0.0);
+            if let Some(z) = p.z.as_ref().filter(|_| map_has_bar(&p.rs)) {
+                right += BAR_GAP * fs + BAR_WIDTH * fs + y_side(z, st);
+            }
+            right = right.max(r_over);
             if is_outside(&p.legend) {
                 if let Some(d) = legend_dims(p, st) {
                     right += d.w + fs;
                 }
             }
             let mut top: f64 = 0.45 * fs;
-            let has_exp = (p.y.show_labels && p.y.ticks.exponent.is_some()) || p.y2.as_ref().is_some_and(|a| a.ticks.exponent.is_some());
+            let has_exp = (p.y.show_labels && p.y.ticks.exponent.is_some()) || p.y2.as_ref().is_some_and(|a| a.ticks.exponent.is_some()) || (map_has_bar(&p.rs) && p.z.as_ref().is_some_and(|a| a.ticks.exponent.is_some()));
             if has_exp {
                 top = 1.6 * fs;
             }
@@ -927,6 +1002,64 @@ fn layout(panels: &mut [Panel], spec: &FigureSpec, st: &Style, cv: &Canvas, lay:
         p.r = [x0(p.col), y0(p.row), x0(p.col + p.colspan - 1) + pw, y0(p.row + p.rowspan - 1) + ph];
     }
     Ok(())
+}
+
+/// Space between the plot and its color bar, and the width of the bar, in font sizes.
+const BAR_GAP: f64 = 0.9;
+const BAR_WIDTH: f64 = 1.1;
+
+/// Width of the ticks, tick labels and title beside a vertical axis.
+fn y_side(a: &Ax, st: &Style) -> f64 {
+    if !a.show_labels {
+        return 0.0;
+    }
+    let out = if st.tick_out { st.tl } else { 0.0 };
+    let wmax = a.runs.iter().map(|r| text::width(r, st.fs)).fold(0.0, f64::max);
+    out + 0.45 * st.fs + wmax + if a.label.is_empty() { 0.0 } else { 0.6 * st.fs + st.label_fs }
+}
+
+fn map_has_bar(rs: &[RS]) -> bool {
+    rs.iter().any(|s| s.map.as_ref().is_some_and(|m| m.colorbar))
+}
+
+/// The color scale of the panel's heat map: limits from the visible cells.
+fn color_axis(spec: Option<&Short<AxisSpec>>, rs: &[RS], x: &AxisSpec, y: &AxisSpec, at: &str, diags: &mut Vec<Diag>, pi: usize) -> Result<Option<Ax>> {
+    let Some(m) = rs.iter().find_map(|s| s.map.as_ref()) else {
+        if spec.is_some() {
+            return Err(NgError::new("spec", "`z` is the color scale of a heatmap, and this panel has none").hint("add a series with \"type\": \"heatmap\"").at(format!("{at}z")));
+        }
+        return Ok(None);
+    };
+    let mut a = make_axis(spec, m.zlabel.clone());
+    for (n, set) in [("invert", a.spec.invert.is_some()), ("grid", a.spec.grid.is_some())] {
+        if set {
+            return Err(NgError::new("spec", format!("`{n}` does not apply to a color scale")).hint("to turn the colors around, use a reversed `colormap` such as \"viridis-r\"").at(format!("{at}z.{n}")));
+        }
+    }
+    let mut e = Ext::new();
+    e.tight = true;
+    if let Some((lo, hi)) = m.z_range(x, y, a.log) {
+        // The neutral color of a two-sided map belongs at zero.
+        if m.diverging && !a.log && a.spec.min.is_none() && a.spec.max.is_none() && lo < 0.0 && hi > 0.0 {
+            let v = hi.max(-lo);
+            e.add(-v);
+            e.add(v);
+        } else {
+            e.add(lo);
+            e.add(hi);
+        }
+        if m.diverging && (lo >= 0.0 || hi <= 0.0) && a.spec.min.is_none() && a.spec.max.is_none() {
+            diags.push(Diag::info("one_sided_values", "`coolwarm` has a neutral middle meant for zero, but all values have one sign; `viridis` shows them more plainly, or set `z.min` and `z.max`").panel(pi));
+        }
+    }
+    (a.lo, a.hi) = axis_range(&e, &a.spec, 0.0, 0.0, &format!("{at}z"))?;
+    if a.log {
+        let bad = m.z.iter().filter(|z| **z <= 0.0).count();
+        if bad > 0 {
+            diags.push(Diag::warn("log_nonpositive", format!("{bad} value(s) at or below zero have no color on the log z scale and are left blank")).panel(pi));
+        }
+    }
+    Ok(Some(a))
 }
 
 fn fit_box(p: &Panel, st: &Style) -> Option<(f64, f64)> {
@@ -1049,8 +1182,118 @@ fn band_path(xs: &[f64], lo: &[f64], hi: &[f64], p: &Panel, y2: bool) -> String 
     pd.d
 }
 
+/// Draw the cells. Returns a note when neighbouring cells had to be averaged.
+fn draw_map(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, pi: usize, st: &Style, diags: &mut Vec<Diag>) -> Option<String> {
+    let z = p.z.as_ref()?;
+    let r = p.r;
+    // Only the part inside the axes counts for how fine the cells are.
+    let (w, h) = ((p.px(*m.xe.last()?) - p.px(m.xe[0])).abs(), (p.py(*m.ye.last()?, false) - p.py(m.ye[0], false)).abs());
+    let (xe, ye, v, bx, by) = heat::thin(m, w, h, 0.24);
+    let nx = xe.len() - 1;
+    let mut cells = heat::Shades::new();
+    let (px, py): (Vec<f64>, Vec<f64>) = (xe.iter().map(|x| p.px(*x)).collect(), ye.iter().map(|y| p.py(*y, false)).collect());
+    for j in 0..ye.len() - 1 {
+        let (t, b) = (py[j].min(py[j + 1]), py[j].max(py[j + 1]));
+        if b < r[1] || t > r[3] {
+            continue;
+        }
+        let mut i = 0;
+        while i < nx {
+            let f = z.frac(v[j * nx + i]);
+            let from = i;
+            i += 1;
+            if !f.is_finite() {
+                continue;
+            }
+            // Neighbours of one shade become one rectangle.
+            while i < nx && z.frac(v[j * nx + i]).is_finite() && heat::shade(z.frac(v[j * nx + i])) == heat::shade(f) {
+                i += 1;
+            }
+            let (a, c) = (px[from].min(px[i]), px[from].max(px[i]));
+            if c >= r[0] && a <= r[2] {
+                cells.add(f, [a, t, c, b]);
+            }
+        }
+    }
+    sc.items.push(Item::Cells { layers: cells.layers(&m.cmap), clip: Some(pi) });
+    if m.show_values {
+        let n = m.xs.len();
+        let size = st.fs * 0.9;
+        let decimals = {
+            let span = z.hi - z.lo;
+            if span > 0.0 { (2 - span.log10().floor() as i32).clamp(0, 6) as usize } else { 2 }
+        };
+        let mut wide = 0;
+        for (k, v) in m.z.iter().enumerate().filter(|(_, v)| v.is_finite()) {
+            let (i, j) = (k % n, k / n);
+            let (cx, cy) = (0.5 * (px[i] + px[i + 1]), 0.5 * (py[j] + py[j + 1]));
+            if bx > 1 || by > 1 || cx < r[0] || cx > r[2] || cy < r[1] || cy > r[3] {
+                continue;
+            }
+            let s = match z.spec.format.as_deref() {
+                Some(f) => ticks::format_value(*v, f).unwrap_or_default(),
+                None if v.abs() >= 1e5 || (*v != 0.0 && v.abs() < 1e-4) => ticks::fmt_sci(*v, 1),
+                None => ticks::fmt_fixed(*v, decimals),
+            };
+            let runs = text::parse_markup(&s).0;
+            if text::width(&runs, size) > (px[i + 1] - px[i]).abs() * 0.95 || size > (py[j + 1] - py[j]).abs() {
+                wide += 1;
+            }
+            let bg = if z.frac(*v).is_finite() { color::sample_map(&m.cmap, z.frac(*v)) } else { sc.background_or_white() };
+            let color = if Rgba::BLACK.contrast(&bg) >= Rgba::WHITE.contrast(&bg) { Rgba::BLACK } else { Rgba::WHITE };
+            sc.items.push(Item::Text(TextItem { x: cx, y: cy + 0.36 * size, runs, size, anchor: Anchor::Middle, rotate: 0.0, color, role: Role::Annotation, panel: Some(pi), what: "a cell value".into() }));
+        }
+        if wide > 0 {
+            diags.push(Diag::warn("cell_text_too_big", format!("{wide} value(s) written by `show_values` do not fit their cells; enlarge the figure, shorten them with `z.format`, or turn `show_values` off")).panel(pi));
+        }
+    }
+    (bx > 1 || by > 1).then(|| format!("the grid is finer than the figure can show; blocks of {bx} × {by} cells were averaged for drawing"))
+}
+
+fn draw_bar(sc: &mut Scene, p: &Panel, m: &heat::HeatMap, z: &Ax, pi: usize, st: &Style) {
+    let [_, y0, x1, y1] = p.r;
+    let fs = st.fs;
+    let a = x1 + p.y2.as_ref().map(|a| y_side(a, st)).unwrap_or(0.0) + BAR_GAP * fs;
+    let b = a + BAR_WIDTH * fs;
+    let mut cells = heat::Shades::new();
+    let n = heat::SHADES;
+    let at = |k: usize| y1 - k as f64 / n as f64 * (y1 - y0);
+    for k in 0..n {
+        cells.add(k as f64 / (n - 1) as f64, [a, at(k + 1), b, at(k)]);
+    }
+    sc.clips.push([a, y0, b, y1]);
+    sc.items.push(Item::Cells { layers: cells.layers(&m.cmap), clip: Some(sc.clips.len() - 1) });
+    let mut pd = PathData::new();
+    pd.rect(a, y0, b, y1);
+    let len = if st.tick_out { st.tl } else { 0.0 };
+    for (v, l) in z.ticks.major.iter().map(|v| (v, 1.0)).chain(z.ticks.minor.iter().map(|v| (v, 0.55))) {
+        let f = z.frac(*v);
+        if (-1e-6..=1.0 + 1e-6).contains(&f) {
+            let y = y1 - f * (y1 - y0);
+            pd.move_to(b, y).line_to(b + st.tl.min(len.max(st.tl * 0.6)) * l, y);
+        }
+    }
+    sc.items.push(Item::Path { d: pd.d, stroke: Some(Stroke::solid(Rgba::BLACK, st.aw)), fill: None, clip: None });
+    let mut put = |x: f64, y: f64, runs: Vec<Run>, size: f64, anchor: Anchor, rotate: f64, role: Role, what: String| {
+        sc.items.push(Item::Text(TextItem { x, y, runs, size, anchor, rotate, color: Rgba::BLACK, role, panel: Some(pi), what }));
+    };
+    let g = len + 0.45 * fs;
+    let mut wmax = 0.0f64;
+    for (v, r) in z.ticks.major.iter().zip(&z.runs) {
+        wmax = wmax.max(text::width(r, fs));
+        put(b + g, y1 - z.frac(*v) * (y1 - y0) + 0.36 * fs, r.clone(), fs, Anchor::Start, 0.0, Role::TickLabel, format!("color bar tick label \"{}\"", text::plain(r)));
+    }
+    put(b + g + wmax + 0.55 * fs, (y0 + y1) / 2.0, z.label_runs(), st.label_fs, Anchor::Middle, -90.0, Role::AxisLabel, "color bar label".into());
+    if let Some(e) = z.ticks.exponent {
+        put(a, y0 - 0.4 * fs, exponent_runs(e), fs, Anchor::Start, 0.0, Role::Multiplier, "color bar factor".into());
+    }
+}
+
 fn draw_series(sc: &mut Scene, p: &Panel, s: &RS, pi: usize) {
     let clip = Some(pi);
+    if s.map.is_some() {
+        return;
+    }
     let stroke = Stroke { color: s.color, width: s.lw, dash: s.dash.clone(), round: s.dash.is_empty() };
     if !s.bars.is_empty() {
         let mut pd = PathData::new();
@@ -1181,6 +1424,10 @@ fn draw_annotation(sc: &mut Scene, p: &Panel, a: &Annotation, pi: usize, st: &St
             let a = rot.to_radians();
             let item = TextItem { x: q.0 + dy * a.sin(), y: q.1 + dy * a.cos(), runs, size, anchor: an.0, rotate: rot, color: c, role: Role::Annotation, panel: Some(pi), what: what.clone() };
             let b = item.bbox();
+            if let Some(bg) = p.under(((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)).filter(|bg| c.contrast(bg) < 2.5) {
+                let better = if Rgba::WHITE.contrast(&bg) > Rgba::BLACK.contrast(&bg) { "white" } else { "black" };
+                diags.push(Diag::warn("low_contrast", format!("{what} is hard to read on the heatmap; set its \"color\" to \"{better}\"")).panel(pi));
+            }
             if ink.iter().any(|i| i.0 > b[0] && i.0 < b[2] && i.1 > b[1] && i.1 < b[3]) {
                 diags.push(Diag::info("annotation_on_data", format!("{what} sits on top of plotted data")).panel(pi));
             }
@@ -1359,7 +1606,7 @@ fn draw_frame(sc: &mut Scene, p: &Panel, pi: usize, st: &Style) {
 }
 
 fn draw_legend(sc: &mut Scene, p: &Panel, pi: usize, d: &LegendDims, x: f64, y: f64) {
-    if p.legend.frame == Some(true) {
+    if p.legend.frame.unwrap_or(p.map().is_some() && !is_outside(&p.legend)) {
         let g = 0.35 * d.fs;
         let mut pd = PathData::new();
         pd.rect(x - g, y - g, x + d.w + g, y + d.h + g);
@@ -1410,6 +1657,7 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
         Ok(())
     };
     ann(sc, diags, true, &pts)?;
+    let map_note = p.map().and_then(|m| draw_map(sc, p, m, pi, st, diags));
     let mut g = PathData::new();
     if p.x.spec.grid.unwrap_or(st.grid) {
         p.x.ticks.major.iter().for_each(|v| {
@@ -1425,6 +1673,9 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
     p.rs.iter().for_each(|s| draw_series(sc, p, s, pi));
     p.rs.iter().for_each(|s| draw_fit(sc, p, s, pi));
     draw_frame(sc, p, pi, st);
+    if let (Some(m), Some(z)) = (p.map().filter(|m| m.colorbar), &p.z) {
+        draw_bar(sc, p, m, z, pi, st);
+    }
     let before = sc.items.len();
     ann(sc, diags, false, &pts)?;
     // The legend also keeps clear of annotation text.
@@ -1477,6 +1728,24 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
         if let Some(l) = &s.label {
             o.insert("label".into(), json!(text::plain(&text::parse_markup(l).0)));
         }
+        if let Some(m) = &s.map {
+            m.report(&mut o);
+            if let Some(z) = &p.z {
+                let beyond = m.z.iter().filter(|v| v.is_finite() && !z.contains(**v) && !(z.log && **v <= 0.0)).count();
+                if beyond > 0 {
+                    o.insert("cells_beyond_color_scale".into(), json!(beyond));
+                }
+            }
+            if m.xe[m.xe.len() - 1] <= p.x.lo || m.xe[0] >= p.x.hi || m.ye[m.ye.len() - 1] <= p.y.lo || m.ye[0] >= p.y.hi {
+                diags.push(Diag::warn("series_not_visible", format!("series {i} lies entirely outside the axis limits")).panel(pi));
+            }
+            let notes: Vec<&String> = s.notes.iter().chain(map_note.as_ref()).collect();
+            if !notes.is_empty() {
+                o.insert("notes".into(), json!(notes));
+            }
+            series.push(Value::Object(o));
+            continue;
+        }
         o.insert("points".into(), json!(s.x.len()));
         o.insert("color".into(), json!(s.color.hex()));
         for (k, v) in [("x_extent", &s.x), ("y_extent", &s.y)] {
@@ -1512,6 +1781,9 @@ fn draw_panel(sc: &mut Scene, p: &Panel, pi: usize, st: &Style, pal: &[Rgba], di
     out.insert("y".into(), p.y.json());
     if let Some(a) = &p.y2 {
         out.insert("y2".into(), a.json());
+    }
+    if let Some(a) = &p.z {
+        out.insert("z".into(), a.json());
     }
     out.insert("series".into(), json!(series));
     Ok(Value::Object(out))

@@ -206,3 +206,57 @@ fn old_and_open_spreadsheet_formats() {
         assert_eq!(r["preview"]["head"][1], json!(["2026-12-22 10:00:10", 0.1, 1.33333, 10.0]), "{r}");
     }
 }
+
+fn map(extra: Value) -> Value {
+    let mut v = json!({"x": "x", "y": "y", "z": "z", "series": [{"type": "heatmap", "x": [1, 2, 4], "y": [10, 20], "z": [[1, 2, 3], [4, null, -6]]}]});
+    v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    v
+}
+
+#[test]
+fn a_heatmap_reports_its_grid_and_extremes() {
+    let r = ok("plot", map(json!({})));
+    assert_eq!(r["ok"], true, "{r}");
+    let p = &r["panels"][0];
+    let s = &p["series"][0];
+    assert_eq!((&s["grid"], &s["empty_cells"]), (&json!([3, 2]), &json!(1)));
+    assert_eq!(s["highest"], json!({"x": 1.0, "y": 20.0, "z": 4.0}));
+    assert_eq!(s["lowest"], json!({"x": 4.0, "y": 20.0, "z": -6.0}));
+    // The axes end at the cell borders.
+    assert_eq!((&p["x"]["min"], &p["x"]["max"], &p["y"]["max"]), (&json!(0.5), &json!(5.0), &json!(25.0)));
+    let r = ok("plot", map(json!({"z": {"label": "z", "min": 0, "max": 3}})));
+    assert_eq!(r["panels"][0]["series"][0]["cells_beyond_color_scale"], 2);
+}
+
+#[test]
+fn two_sided_maps_are_centred_on_zero() {
+    let mut v = map(json!({}));
+    v["series"][0]["colormap"] = json!("coolwarm");
+    let z = ok("plot", v)["panels"][0]["z"].clone();
+    assert_eq!((&z["min"], &z["max"]), (&json!(-6.0), &json!(6.0)));
+}
+
+#[test]
+fn heatmaps_from_long_and_wide_tables_agree() {
+    let long = json!({"data": {"columns": {"a": [2, 1, 1, 2], "b": [5, 5, 6, 6], "c": [3, 1, 7, 9]}}, "series": [{"type": "heatmap"}]});
+    let wide = json!({"data": {"columns": {"b": [5, 6], "1": [1, 7], "2": [3, 9]}}, "series": [{"type": "heatmap", "y": "b", "z": "*"}]});
+    let (l, w) = (ok("plot", long), ok("plot", wide));
+    for k in ["grid", "highest", "lowest", "x_extent", "y_extent"] {
+        assert_eq!(l["panels"][0]["series"][0][k], w["panels"][0]["series"][0][k], "{k}");
+    }
+}
+
+#[test]
+fn heatmap_problems_are_reported() {
+    let mut v = map(json!({}));
+    v["series"][0]["opacity"] = json!(0.5);
+    assert_eq!(err("plot", v).at.as_deref(), Some("series[0].opacity"));
+    let e = err("plot", json!({"series": [{"x": [1, 2], "y": [1, 2]}], "z": "z"}));
+    assert_eq!(e.at.as_deref(), Some("z"));
+    let x: Vec<f64> = (0..50).map(|i| (i as f64 * 0.7).sin()).collect();
+    let y: Vec<f64> = (0..50).map(|i| (i as f64 * 1.3).cos()).collect();
+    let r = ok("plot", json!({"x": "x", "y": "y", "z": "z", "series": [{"type": "heatmap", "x": x, "y": y, "z": x}]}));
+    assert!(codes(&r).contains(&"sparse_map".to_string()), "{r}");
+    let r = ok("plot", map(json!({"annotations": [{"type": "text", "x": 1, "y": 10, "text": "A", "color": "yellow", "anchor": "center"}]})));
+    assert!(codes(&r).contains(&"low_contrast".to_string()), "{r}");
+}

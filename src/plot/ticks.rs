@@ -112,6 +112,16 @@ fn parse_format(f: Option<&str>) -> Result<Fmt> {
     Err(bad())
 }
 
+/// One value in a tick format such as `".2f"`.
+pub fn format_value(v: f64, f: &str) -> Result<String> {
+    Ok(match parse_format(Some(f))? {
+        Fmt::Auto => fmt_fixed(v, 2),
+        Fmt::Fixed(d) => fmt_fixed(v, d),
+        Fmt::Sci(d) => fmt_sci(v, d),
+        Fmt::Percent => format!("{}%", fmt_fixed(v * 100.0, 0)),
+    })
+}
+
 /// Ticks for a linear axis from `lo` to `hi` (lo < hi).
 pub fn linear(lo: f64, hi: f64, max_ticks: usize, o: &TickOpts) -> Result<TickSet> {
     let fmt = parse_format(o.format)?;

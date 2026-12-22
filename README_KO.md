@@ -170,8 +170,40 @@ nungeum inspect examples/jv.xlsx --sheet JV
 | `band` | 띠 | `ymin`, `ymax` |
 | `histogram` | 히스토그램 | `x`, `bins`, `density` |
 | `function` | x에 대한 식 | `expr`, `range` |
+| `heatmap` | 색으로 채운 칸과 색 막대 | `x`, `y`, `z`, `colormap` |
 
-모든 시리즈에 `label`, `color`, `line_width`, `opacity`, `axis`(`"y2"`는 오른쪽 축), `scale`, `offset`(스펙트럼 쌓기), `transform`([데이터 처리 단계](#데이터-처리-단계))을 쓸 수 있다.
+`heatmap`을 뺀 모든 시리즈에 `label`, `color`, `line_width`, `opacity`, `axis`(`"y2"`는 오른쪽 축), `scale`, `offset`(스펙트럼 쌓기), `transform`([데이터 처리 단계](#데이터-처리-단계))을 쓸 수 있다.
+
+### 히트맵
+
+![히트맵 두 개](docs/heatmap.png)
+
+*[examples/heatmap.json](examples/heatmap.json), 합성 데이터*
+
+```json
+{
+  "x": "Wavelength (nm)",
+  "y": "Time (ns)",
+  "z": {"label": "PL intensity (a.u.)", "min": 0, "max": 1},
+  "series": [{"type": "heatmap", "data": "map.csv", "x": "Wavelength", "z": "*"}],
+  "output": "out/map.png"
+}
+```
+
+값은 세 가지 형태로 줄 수 있다.
+
+| 데이터 | 요청 |
+|---|---|
+| 한 행에 점 하나 | `"x": "T", "y": "V", "z": "I"` |
+| 열 이름이 위치인 표(`0 ns`, `2 ns`, …) | `"x": "Wavelength", "z": "*"`. 열 이름이 x축이면 `"x"` 대신 `"y"`를 적는다 |
+| 요청 안의 행렬. 안쪽 배열 하나가 y 하나다 | `"x": [1, 2, 3], "y": [10, 20], "z": [[1, 2, 3], [4, null, 6]]` |
+
+- `x`, `y`와 나란히 적는 `z`는 색 눈금이다. `label`, `min`, `max`, `scale`(`"log"`), 눈금, `format`을 받는다.
+- `colormap`은 `viridis`(기본), `plasma`, `inferno`, `grayscale`, `coolwarm`이다. 뒤에 `-r`을 붙이면 뒤집고, 색 목록을 직접 줄 수도 있다. `coolwarm`은 값에 양수와 음수가 섞여 있으면 0을 가운데에 둔다.
+- `show_values`는 칸마다 값을 적는다. `colorbar: false`는 색 막대를 뺀다.
+- 위치가 글자면 항목 축이 된다. 간격이 고르지 않으면 점 사이 가운데에서 칸이 만난다. 빈 칸은 비워 두고, 같은 자리에 값이 여럿이면 평균을 쓰며 보고에 적는다.
+- 보간은 하지 않는다. 격자를 이루지 않는 점들은 경고한다.
+- 위에 선, 점, 주석을 겹쳐 그릴 수 있다.
 
 ### 축
 
@@ -390,7 +422,8 @@ JSON에서는 역슬래시를 두 번 쓴다: `"2\\theta"`.
 
 ## 한계
 
-- 등고선, 히트맵, 3D 그림이 없다.
+- 등고선과 3D 그림이 없고, 흩어진 점을 격자로 보간하지 않는다.
+- 히트맵은 패널마다 하나만 그린다.
 - 엑셀은 읽기만 하고, 결과는 CSV로 저장한다.
 - `.xlsb`는 같은 라이브러리로 읽지만 시험해 보지 않았다.
 - 여러 데이터가 매개변수를 공유하는 피팅이 없다.

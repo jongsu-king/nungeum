@@ -30,10 +30,13 @@ Inline data: "data": {"columns": {"x": [1, 2, 3], "y": [2.1, 3.9, 6.2]}}, or arr
 
 ## Series
 
-`type`: line (default), scatter, bar, step, area, band (`ymin`, `ymax`), histogram (`x`, `bins`, `density`), function (`expr`, `range`).
+`type`: line (default), scatter, bar, step, area, band (`ymin`, `ymax`), histogram (`x`, `bins`, `density`), function (`expr`, `range`), heatmap (`z`, `colormap`).
 Common fields: `label`, `color` (#rrggbb, name, C0…C9), `marker`, `marker_fill` ("none" = open), `dash`, `line_width`, `opacity`, `yerr`, `xerr`, `axis`: "y2", `offset` and `scale` (stacked spectra).
 `bar` with a text x column makes a category axis; several bar series stand side by side.
 `transform` runs data steps first: [{"op": "baseline"}, {"op": "normalize"}]. x and y default to the series' own columns.
+
+Heatmap, one row per point: {"type": "heatmap", "x": "T", "y": "V", "z": "I"}. Table whose column names are positions: {"type": "heatmap", "x": "Wavelength", "z": "*"} (names go on y; give `y` instead of `x` to put them on x). Matrix: "z": [[1, 2], [3, null]], one inner array per y.
+The color scale is the axis `z` beside `x` and `y`: "z": {"label": "PL (a.u.)", "min": 0, "scale": "log"}. `colormap`: viridis, plasma, inferno, grayscale, coolwarm (values on both sides of zero), `-r` reverses. `show_values` writes numbers into the cells. No interpolation: x and y must form a grid.
 
 Fit inside a figure:
 {"type": "scatter", "x": "t", "y": "I", "fit": {"model": "exp_decay", "annotate": true}}
